@@ -112,7 +112,7 @@ Exporte o perfil com capas para outro PC. Painel em português e inglês.
 | WebView2 | Já vem no Windows 11 e nas versões atuais do Windows 10 |
 | Espaço | Cerca de 16 MB |
 
-**Atualizar:** rode o instalador de uma versão nova; ele reconhece a instalação e substitui os arquivos. O app também avisa em **Configurações > Verificar** quando houver versão nova.
+**Atualizar:** quando houver versão nova, o botão **Atualizar** aparece no menu lateral, acima da troca de tema. Um clique baixa o instalador, fecha o app, atualiza e abre de novo. Quem tem a 0.1.0 precisa rodar o instalador novo manualmente uma vez.
 
 **Desinstalar:** pelo **Configurações > Aplicativos** do Windows. O desinstalador remove o app, os atalhos, o registro, a inicialização automática, o cache e o modo compatibilidade que tiver sido instalado nos jogos. Os seus dados também saem, se você deixar a opção marcada.
 
@@ -184,7 +184,7 @@ Em **Configurações**: iniciar com o Windows, o que o **X** faz (ir para a band
 <img src="assets/readme/titulo-privacidade.svg" alt="Privacidade e segurança" width="100%">
 
 - **Sem conta, sem anúncios, sem telemetria.** Tudo fica no seu PC, em `%LOCALAPPDATA%\LigaGame`.
-- **O app só usa a internet** para baixar capas (Steam, ou Capas online, que vem desligado) e quando você clica em **Verificar atualizações**. Nas capas online, só o nome do jogo é enviado.
+- **O app usa a internet** para baixar capas (Steam, ou Capas online, que vem desligado) e para consultar no GitHub se existe versão nova (ao abrir e uma vez por dia). A atualização só é baixada quando você clica. Nas capas online, só o nome do jogo é enviado.
 - **Não mexe dentro dos jogos.** O modo sem bordas muda só o estilo da janela, pelo próprio Windows.
 - **O modo compatibilidade é a única exceção** e tem travas no código: só é instalado quando você pede, é recusado em jogos online e em qualquer jogo com anti-cheat (Easy Anti-Cheat, BattlEye, Vanguard e outros) e só remove arquivos com a marca do Liga Borderless.
 - **Instala sem administrador** e o desinstalador apaga só o que o instalador criou.

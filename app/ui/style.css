@@ -181,7 +181,19 @@ nav { display: grid; gap: 5px; }
   display: grid; grid-template-columns: repeat(3, 1fr); gap: 2px; padding: 3px;
   border: 1px solid var(--line-strong); border-radius: 9px; background: var(--field);
 }
-.sidebar .theme-switch { margin-top: auto; }
+.sidebar-bottom { display: grid; gap: 10px; margin-top: auto; }
+.update-button {
+  display: flex; align-items: center; justify-content: center; gap: 7px; min-height: 34px; padding: 0 8px;
+  border: 1px solid var(--red-border); border-radius: 8px; background: var(--red-action); color: #fff;
+  font-size: 12.5px; font-weight: 650; animation: update-pulse 2.2s ease-in-out infinite;
+}
+.update-button:hover { background: var(--red-action-hover); }
+.update-button:disabled { cursor: wait; opacity: .7; animation: none; }
+.update-button svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+@keyframes update-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--red-action) 0%, transparent); transform: scale(1); }
+  50% { box-shadow: 0 0 0 5px color-mix(in srgb, var(--red-action) 28%, transparent); transform: scale(1.025); }
+}
 .theme-switch button {
   display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 28px; padding: 0 8px;
   border: 0; border-radius: 6px; background: transparent; color: var(--muted); font-size: 12px; font-weight: 600;

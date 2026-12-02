@@ -20,7 +20,7 @@ const en = {
   "Steam, Epic, GOG, Ubisoft, EA, Battle.net e Xbox.": "Steam, Epic, GOG, Ubisoft, EA, Battle.net and Xbox.",
   "Leve e de código aberto": "Lightweight and open source",
   "Sem anúncios e sem coleta de dados.": "No ads and no data collection.",
-  "O Liga Borderless está aberto. Feche pelo menu Sair da bandeja antes de continuar.": "Liga Borderless is open. Close it from the tray's Quit menu before continuing.",
+  "O Liga Borderless está aberto. Ele será fechado automaticamente para continuar.": "Liga Borderless is open. It will be closed automatically to continue.",
   "Ao instalar, você aceita a": "By installing, you accept the",
   "Personalizar": "Customize",
   "Do seu jeito": "Your way",
@@ -71,7 +71,7 @@ const en = {
   "Algo deu errado": "Something went wrong",
   "Tentar de novo": "Try again",
   "Minimizar": "Minimize",
-  "O Liga Borderless está aberto. Feche pelo menu Sair da bandeja e tente de novo.": "Liga Borderless is open. Close it from the tray's Quit menu and try again.",
+  "Não consegui fechar o Liga Borderless. Feche pelo menu Sair da bandeja e tente de novo.": "I couldn't close Liga Borderless. Close it from the tray's Quit menu and try again.",
   "Escolha uma pasta dentro de um disco, não a raiz dele.": "Choose a folder inside a drive, not the drive root.",
   "Escolha uma pasta fora da pasta do Windows.": "Choose a folder outside the Windows folder.",
   "Não encontrei o Liga Borderless instalado nesta pasta.": "Liga Borderless isn't installed in this folder.",
@@ -180,7 +180,6 @@ function finish(mode) {
 
 async function install() {
   lastAction = install;
-  if (await refreshRunning()) return fail("O Liga Borderless está aberto. Feche pelo menu Sair da bandeja e tente de novo.");
   try {
     await invoke("install", { options: { desktop: byId("opt-desktop").checked, startup: byId("opt-startup").checked } });
     await follow("install");
@@ -191,7 +190,6 @@ async function install() {
 
 async function uninstall() {
   lastAction = uninstall;
-  if (await refreshRunning()) return fail("O Liga Borderless está aberto. Feche pelo menu Sair da bandeja e tente de novo.");
   try {
     await invoke("uninstall", { removeData: byId("remove-data").checked });
     await follow("uninstall");
@@ -269,6 +267,11 @@ async function start() {
   }
   if (info.packageError) {
     fail(info.packageError);
+  } else if (info.update) {
+    byId("opt-desktop").checked = info.desktop;
+    await install();
+    // Deu certo: reabre o app atualizado e fecha o instalador.
+    if (current === "done") await actions.finish();
   } else {
     show(info.mode === "uninstall" ? "confirm" : "welcome");
   }

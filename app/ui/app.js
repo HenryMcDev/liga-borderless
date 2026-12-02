@@ -5,7 +5,6 @@ const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 const { t, language, setLanguage, translateTree } = window.i18n;
 const locale = language() === "en" ? "en-US" : "pt-BR";
-const RELEASES_API = "https://api.github.com/repos/HenryMcDev/liga-borderless/releases/latest";
 const DEFAULT_SHORTCUT = "Ctrl+Alt+B";
 const pages = {
   home: ["Meus jogos", "Um clique em Ativar tela cheia deixa o jogo sem bordas agora e em todas as próximas aberturas."],
@@ -423,7 +422,7 @@ function updateCard(entry, row) {
       applied: "Sair da tela cheia",
       pending: "Sair da tela cheia",
       open: "Ativar tela cheia",
-      armed: onlyGlobal ? "Automático" : "Desativar",
+      armed: onlyGlobal ? "Automático pela regra geral" : "Desativar",
       idle: "Ativar tela cheia",
     }[state]));
     entry.button.disabled = onlyGlobal;
@@ -685,14 +684,14 @@ function keyName(code) {
   return code;
 }
 
-function compareVersions(left, right) {
-  const a = String(left).split(".").map((part) => parseInt(part, 10) || 0);
-  const b = String(right).split(".").map((part) => parseInt(part, 10) || 0);
-  for (let index = 0; index < Math.max(a.length, b.length); index += 1) {
-    const difference = (a[index] ?? 0) - (b[index] ?? 0);
-    if (difference) return Math.sign(difference);
-  }
-  return 0;
+function showUpdate(version) {
+  byId("download-update").hidden = !version;
+  byId("update-now").hidden = !version;
+  if (!version) return;
+  const message = t("Nova versão {0} disponível.", version);
+  text(byId("update-status"), message);
+  byId("update-now").title = message;
+  byId("update-now").setAttribute("aria-label", message);
 }
 
 async function checkUpdate() {
@@ -701,24 +700,29 @@ async function checkUpdate() {
   button.disabled = true;
   text(status, t("Verificando…"));
   try {
-    const response = await fetch(RELEASES_API, { headers: { Accept: "application/vnd.github+json" } });
-    if (response.status === 404) {
-      text(status, t("Nenhuma versão publicada ainda."));
-      return;
-    }
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const release = await response.json();
-    const latest = String(release.tag_name ?? "").replace(/^v/i, "");
-    const newer = Boolean(latest) && compareVersions(latest, dashboard.version) > 0;
-    text(status, newer ? t("Nova versão {0} disponível.", latest) : t("Você está na versão mais recente."));
-    byId("download-update").hidden = !newer;
+    const version = await invoke("check_update");
+    showUpdate(version);
+    if (!version) text(status, t("Você está na versão mais recente."));
   } catch (error) {
-    text(status, t("Não foi possível verificar: {0}", error?.message ?? String(error)));
+    text(status, t("Não foi possível verificar: {0}", String(error)));
   } finally {
     button.disabled = false;
   }
 }
 
+// O instalador fecha o app sozinho; os botões ficam travados até lá.
+async function installUpdate() {
+  const buttons = [byId("update-now"), byId("download-update")];
+  buttons.forEach((button) => { button.disabled = true; });
+  notify(t("Baixando a atualização…"));
+  try {
+    await invoke("install_update");
+  } catch (error) {
+    notify(String(error), true);
+    byId("update-releases").hidden = false;
+    buttons.forEach((button) => { button.disabled = false; });
+  }
+}
 document.querySelectorAll("[data-page]").forEach((button) => {
   button.addEventListener("click", () => {
     if (page === button.dataset.page) return;
@@ -871,9 +875,13 @@ byId("import").addEventListener("click", () => {
   void request("import_profile", {}, t("Perfil importado."));
 });
 byId("check-update").addEventListener("click", () => void checkUpdate());
-byId("download-update").addEventListener("click", () => {
+byId("download-update").addEventListener("click", () => void installUpdate());
+byId("update-now").addEventListener("click", () => void installUpdate());
+byId("update-releases").addEventListener("click", () => {
   invoke("open_link", { target: "releases" }).catch((error) => notify(String(error), true));
 });
+void listen("ligagame-available", (event) => showUpdate(event.payload));
+void invoke("available_update").then(showUpdate);
 byId("grid-link").addEventListener("click", () => {
   invoke("open_link", { target: "steamgriddb" }).catch((error) => notify(String(error), true));
 });

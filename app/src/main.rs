@@ -6,6 +6,7 @@ mod engine;
 mod installed;
 mod online;
 mod startup;
+mod update;
 mod windows;
 
 use engine::{Change, Dashboard, Engine};
@@ -34,6 +35,8 @@ struct AppState {
     exit_pending: AtomicBool,
     /// O aviso "continua na bandeja" aparece só na primeira vez em cada sessão.
     tray_notice_shown: AtomicBool,
+    /// Versão mais nova encontrada no GitHub, para o aviso do painel.
+    update: Mutex<Option<String>>,
 }
 
 fn lock(state: &AppState) -> Result<MutexGuard<'_, Engine>, String> {
@@ -406,6 +409,106 @@ async fn set_shortcut(app: AppHandle, value: String) -> Result<Dashboard, String
     .await
 }
 
+/// Consulta o GitHub e guarda o resultado para o painel.
+fn find_update(app: &AppHandle) -> io::Result<Option<String>> {
+    let version = update::check()?.map(|release| release.version);
+    if let Ok(mut saved) = app.state::<AppState>().update.lock() {
+        saved.clone_from(&version);
+    }
+    Ok(version)
+}
+
+#[tauri::command]
+fn available_update(state: State<'_, AppState>) -> Option<String> {
+    state.update.lock().ok().and_then(|version| version.clone())
+}
+
+#[tauri::command]
+async fn check_update(app: AppHandle) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || find_update(&app))
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())
+}
+
+/// Só roda quando o usuário clica: nada é instalado sozinho no meio de um jogo.
+#[tauri::command]
+async fn install_update() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let release = update::check()?
+            .ok_or_else(|| io::Error::other("Você está na versão mais recente."))?;
+        update::install(&release)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())
+}
+
+/// Verifica ao abrir e uma vez por dia; sem internet, tenta de novo em uma hora.
+fn watch_updates(app: AppHandle) {
+    std::thread::spawn(move || {
+        let mut announced = None;
+        std::thread::sleep(Duration::from_secs(5));
+        loop {
+            let result = find_update(&app);
+            let wait = if result.is_ok() { 24 * 60 * 60 } else { 60 * 60 };
+            if let Ok(Some(version)) = result {
+                if announced.as_ref() != Some(&version) {
+                    let _ = app.emit_to("main", "ligagame-available", &version);
+                    notify_update(&app, &version);
+                    announced = Some(version);
+                }
+            }
+            std::thread::sleep(Duration::from_secs(wait));
+        }
+    });
+}
+
+/// Notificação do Windows, só quando a janela está oculta (aberta, o painel já avisa).
+fn notify_update(app: &AppHandle, version: &str) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    if window.is_visible().unwrap_or(true) {
+        return;
+    }
+    let english = app
+        .state::<AppState>()
+        .dashboard
+        .lock()
+        .map(|cached| cached.english())
+        .unwrap_or(false);
+    let (title, message) = if english {
+        ("Update available", format!("Open Liga Borderless to update to version {version}."))
+    } else {
+        ("Atualização disponível", format!("Abra o Liga Borderless para atualizar para a versão {version}."))
+    };
+    if let Ok(hwnd) = window.hwnd() {
+        windows::notify(hwnd.0 as usize, title, &message);
+    }
+}
+
+/// O instalador e o desinstalador sinalizam este evento para fechar o app com segurança,
+/// pelo mesmo caminho do menu Sair (as janelas dos jogos voltam ao normal).
+fn watch_quit_requests(app: AppHandle) -> io::Result<()> {
+    use windows_sys::Win32::{
+        Foundation::WAIT_OBJECT_0,
+        System::Threading::{CreateEventW, WaitForSingleObject, INFINITE},
+    };
+    let name: Vec<u16> = "Local\\LigaGame.Quit\0".encode_utf16().collect();
+    let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, name.as_ptr()) };
+    if event.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let event = event as usize;
+    std::thread::spawn(move || {
+        while unsafe { WaitForSingleObject(event as _, INFINITE) } == WAIT_OBJECT_0 {
+            request_exit(app.clone());
+        }
+    });
+    Ok(())
+}
+
 /// Só estes endereços podem ser abertos pela interface.
 #[tauri::command]
 fn open_link(target: String) -> Result<(), String> {
@@ -684,6 +787,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             stopping: AtomicBool::new(false),
             exit_pending: AtomicBool::new(false),
             tray_notice_shown: AtomicBool::new(false),
+            update: Mutex::new(None),
         })
         .invoke_handler(tauri::generate_handler![
             dashboard,
@@ -701,6 +805,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             open_link,
             online_cover,
             set_steamgriddb_key,
+            available_update,
+            check_update,
+            install_update,
             quit
         ])
         .setup(move |app| {
@@ -848,6 +955,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     std::thread::sleep(Duration::from_millis(100));
                 }
             });
+            watch_quit_requests(app.handle().clone())?;
+            watch_updates(app.handle().clone());
             Ok(())
         })
         .on_window_event(|window, event| {

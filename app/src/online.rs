@@ -46,7 +46,7 @@ fn checked(handle: *mut core::ffi::c_void) -> io::Result<Handle> {
 }
 
 /// GET em HTTPS. Devolve o status e o corpo, limitado a `limit` bytes.
-fn get(url: &str, headers: &[(&str, &str)], limit: usize) -> io::Result<(u32, Vec<u8>)> {
+pub(crate) fn get(url: &str, headers: &[(&str, &str)], limit: usize) -> io::Result<(u32, Vec<u8>)> {
     let rest = url
         .strip_prefix("https://")
         .ok_or_else(|| io::Error::other("Só HTTPS é aceito."))?;

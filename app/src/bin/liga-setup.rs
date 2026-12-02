@@ -25,7 +25,7 @@ use windows_sys::{
         System::{
             Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED},
             Registry::*,
-            Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE},
+            Threading::{OpenEventW, OpenMutexW, SetEvent, EVENT_MODIFY_STATE, SYNCHRONIZATION_SYNCHRONIZE},
         },
         UI::Shell::{SHGetKnownFolderPath, FOLDERID_Desktop, FOLDERID_Programs},
     },
@@ -284,6 +284,35 @@ fn app_running() -> bool {
     true
 }
 
+const STILL_OPEN: &str = "Não consegui fechar o Liga Borderless. Feche pelo menu Sair da bandeja e tente de novo.";
+
+/// Pede para o app aberto sair (ele restaura as janelas dos jogos antes) e espera o
+/// executável ser liberado. Versões antigas não atendem o pedido: aí o usuário fecha.
+fn close_app(directory: &Path) -> io::Result<()> {
+    if !app_running() {
+        return Ok(());
+    }
+    let name = wide(r"Local\LigaGame.Quit");
+    let event = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr()) };
+    if event.is_null() {
+        return Err(io::Error::other(STILL_OPEN));
+    }
+    unsafe {
+        SetEvent(event);
+        CloseHandle(event);
+    }
+    let executable = directory.join(APP_EXE);
+    for _ in 0..60 {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        // O Windows só deixa abrir para escrita depois que o processo saiu de vez.
+        let released = !executable.is_file() || fs::OpenOptions::new().write(true).open(&executable).is_ok();
+        if !app_running() && released {
+            return Ok(());
+        }
+    }
+    Err(io::Error::other(STILL_OPEN))
+}
+
 fn local_app_data() -> PathBuf {
     std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir)
 }
@@ -319,6 +348,8 @@ struct Progress {
 
 struct Setup {
     mode: Mode,
+    /// Aberto pelo próprio app (`--update`): instala direto, sem perguntar nada.
+    update: bool,
     directory: Mutex<PathBuf>,
     progress: Mutex<Progress>,
 }
@@ -340,6 +371,8 @@ struct Info {
     installed_version: Option<String>,
     directory: String,
     startup: bool,
+    desktop: bool,
+    update: bool,
     size_mb: f64,
     package_error: Option<String>,
 }
@@ -355,6 +388,8 @@ fn info(setup: State<'_, Setup>) -> Info {
         installed_version: read_value(UNINSTALL_KEY, "DisplayVersion"),
         directory: directory.display().to_string(),
         startup: read_value(RUN_KEY, RUN_VALUE).is_some(),
+        desktop: known_folder(&FOLDERID_Desktop).is_some_and(|folder| folder.join(SHORTCUT).is_file()),
+        update: setup.update,
         size_mb: (size as f64 / 1_048_576.0 * 10.0).round() / 10.0,
         package_error: match (setup.mode, payload) {
             (Mode::Install, Err(error)) => Some(error.to_string()),
@@ -565,12 +600,10 @@ fn uninstall_summary() -> Summary {
 
 fn run_install(setup: &Setup, options: &Options) -> io::Result<()> {
     let mut pacer = Pacer::new(setup);
-    if app_running() {
-        return Err(io::Error::other("O Liga Borderless está aberto. Feche pelo menu Sair da bandeja e tente de novo."));
-    }
     let payload = Payload::read()?;
     let directory = setup.directory.lock().map(|path| path.clone()).unwrap_or_default();
     validate_directory(&directory)?;
+    close_app(&directory)?;
     fs::create_dir_all(&directory)?;
 
     pacer.next(setup, 1, 5.0);
@@ -622,13 +655,11 @@ fn run_install(setup: &Setup, options: &Options) -> io::Result<()> {
 
 fn run_uninstall(setup: &Setup, remove_data: bool) -> io::Result<()> {
     let mut pacer = Pacer::new(setup);
-    if app_running() {
-        return Err(io::Error::other("O Liga Borderless está aberto. Feche pelo menu Sair da bandeja e tente de novo."));
-    }
     let directory = setup.directory.lock().map(|path| path.clone()).unwrap_or_default();
     if !directory.join(APP_EXE).is_file() && !directory.join(UNINSTALLER).is_file() {
         return Err(io::Error::other("Não encontrei o Liga Borderless instalado nesta pasta."));
     }
+    close_app(&directory)?;
     // Lido antes de apagar qualquer coisa: o perfil diz onde estão os jogos com o mod.
     let mods = installed_mods();
 
@@ -937,6 +968,7 @@ fn main() {
         .map(PathBuf::from);
     let uninstalling = arguments.iter().any(|argument| argument == "--uninstall") || Payload::read().is_err();
     let mode = if uninstalling { Mode::Uninstall } else { Mode::Install };
+    let update = mode == Mode::Install && arguments.iter().any(|argument| argument == "--update");
 
     let directory = match (mode, given_directory) {
         (Mode::Uninstall, Some(directory)) => directory,
@@ -961,6 +993,7 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .manage(Setup {
             mode,
+            update,
             directory: Mutex::new(directory),
             progress: Mutex::new(Progress::default()),
         })
