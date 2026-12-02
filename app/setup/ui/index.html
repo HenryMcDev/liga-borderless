@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Liga Borderless</title>
+  <link rel="stylesheet" href="setup.css">
+  <script src="setup.js" defer></script>
+</head>
+<body>
+  <div class="frame">
+    <aside class="hero" aria-hidden="true">
+      <div class="streaks"><span></span><span></span><span></span></div>
+      <div class="logo-wrap"><img src="art/logo.png" alt="" width="148" height="148"></div>
+      <p class="brand">Liga <strong>Borderless</strong></p>
+      <p class="tagline" data-i18n="Tela cheia sem bordas em um clique.">Tela cheia sem bordas em um clique.</p>
+      <span class="version" id="version"></span>
+    </aside>
+
+    <main>
+      <header class="titlebar" id="titlebar">
+        <span class="title" id="window-title"></span>
+        <button type="button" class="window-button" id="minimize" aria-label="Minimizar"><svg viewBox="0 0 12 12"><path d="M2 6h8"/></svg></button>
+        <button type="button" class="window-button close" id="close" aria-label="Fechar"><svg viewBox="0 0 12 12"><path d="m2.5 2.5 7 7m0-7-7 7"/></svg></button>
+      </header>
+
+      <!-- Instalação -->
+      <section class="page" data-page="welcome" hidden>
+        <div class="content">
+          <p class="eyebrow" id="welcome-eyebrow"></p>
+          <h1 id="welcome-title"></h1>
+          <ul class="features">
+            <li><span class="feature-icon">⛶</span><span><strong data-i18n="Um clique, tela cheia">Um clique, tela cheia</strong><small data-i18n="Remove as bordas e ocupa o monitor inteiro, sem trocar a resolução.">Remove as bordas e ocupa o monitor inteiro, sem trocar a resolução.</small></span></li>
+            <li><span class="feature-icon">◎</span><span><strong data-i18n="Encontra seus jogos">Encontra seus jogos</strong><small data-i18n="Steam, Epic, GOG, Ubisoft, EA, Battle.net e Xbox.">Steam, Epic, GOG, Ubisoft, EA, Battle.net e Xbox.</small></span></li>
+            <li><span class="feature-icon">⟨⟩</span><span><strong data-i18n="Leve e de código aberto">Leve e de código aberto</strong><small data-i18n="Sem anúncios e sem coleta de dados.">Sem anúncios e sem coleta de dados.</small></span></li>
+          </ul>
+          <p class="notice" id="running-notice" hidden data-i18n="O Liga Borderless está aberto. Feche pelo menu Sair da bandeja antes de continuar.">O Liga Borderless está aberto. Feche pelo menu Sair da bandeja antes de continuar.</p>
+        </div>
+        <footer class="actions">
+          <p class="legal"><span data-i18n="Ao instalar, você aceita a">Ao instalar, você aceita a</span> <button type="button" class="link" data-go="license">GPLv2</button>.</p>
+          <button type="button" class="button ghost" data-go="options" data-i18n="Personalizar">Personalizar</button>
+          <button type="button" class="button primary" data-action="install" id="welcome-install"></button>
+        </footer>
+      </section>
+
+      <section class="page" data-page="options" hidden>
+        <div class="content">
+          <p class="eyebrow" data-i18n="Personalizar">Personalizar</p>
+          <h1 data-i18n="Do seu jeito">Do seu jeito</h1>
+          <label class="field-label" for="directory" data-i18n="Pasta de instalação">Pasta de instalação</label>
+          <div class="path-row">
+            <input type="text" id="directory" readonly>
+            <button type="button" class="button ghost" id="change-directory" data-i18n="Alterar">Alterar</button>
+          </div>
+          <div class="switches">
+            <label class="switch-row"><span data-i18n="Atalho na Área de Trabalho">Atalho na Área de Trabalho</span><input type="checkbox" role="switch" id="opt-desktop" checked></label>
+            <label class="switch-row"><span data-i18n="Iniciar com o Windows">Iniciar com o Windows</span><input type="checkbox" role="switch" id="opt-startup"></label>
+            <label class="switch-row"><span data-i18n="Abrir ao concluir">Abrir ao concluir</span><input type="checkbox" role="switch" id="opt-open" checked></label>
+          </div>
+          <p class="hint" id="size-hint"></p>
+        </div>
+        <footer class="actions">
+          <button type="button" class="button ghost" data-go="welcome" data-i18n="Voltar">Voltar</button>
+          <button type="button" class="button primary" data-action="install" id="options-install"></button>
+        </footer>
+      </section>
+
+      <section class="page" data-page="license" hidden>
+        <div class="content">
+          <p class="eyebrow" data-i18n="Código aberto">Código aberto</p>
+          <h1 data-i18n="Licença GPLv2">Licença GPLv2</h1>
+          <pre class="license" id="license-text"></pre>
+          <button type="button" class="link" id="repository" data-i18n="Ver o código no GitHub">Ver o código no GitHub</button>
+        </div>
+        <footer class="actions">
+          <button type="button" class="button ghost" data-go="back" data-i18n="Voltar">Voltar</button>
+        </footer>
+      </section>
+
+      <!-- Desinstalação -->
+      <section class="page" data-page="confirm" hidden>
+        <div class="content">
+          <p class="eyebrow" data-i18n="Desinstalar">Desinstalar</p>
+          <h1 data-i18n="Remover o Liga Borderless?">Remover o Liga Borderless?</h1>
+          <ul class="removal">
+            <li data-i18n="O app e o desinstalador">O app e o desinstalador</li>
+            <li data-i18n="Atalhos do Menu Iniciar e da Área de Trabalho">Atalhos do Menu Iniciar e da Área de Trabalho</li>
+            <li data-i18n="Registro no Windows e inicialização automática">Registro no Windows e inicialização automática</li>
+            <li id="removal-mods" hidden></li>
+            <li data-i18n="Cache do painel e do instalador">Cache do painel e do instalador</li>
+          </ul>
+          <div class="switches">
+            <label class="switch-row"><span><span data-i18n="Apagar também meus dados">Apagar também meus dados</span><small id="data-hint" data-i18n="Lista de jogos, preferências, estatísticas e capas.">Lista de jogos, preferências, estatísticas e capas.</small></span><input type="checkbox" role="switch" id="remove-data" checked></label>
+          </div>
+          <p class="notice" id="running-notice-uninstall" hidden data-i18n="O Liga Borderless está aberto. Feche pelo menu Sair da bandeja antes de continuar.">O Liga Borderless está aberto. Feche pelo menu Sair da bandeja antes de continuar.</p>
+        </div>
+        <footer class="actions">
+          <button type="button" class="button ghost" data-action="close" data-i18n="Cancelar">Cancelar</button>
+          <button type="button" class="button danger" data-action="uninstall" data-i18n="Desinstalar">Desinstalar</button>
+        </footer>
+      </section>
+
+      <!-- Comum -->
+      <section class="page" data-page="progress" hidden>
+        <div class="content">
+          <p class="eyebrow" id="progress-eyebrow"></p>
+          <div class="percent"><span id="percent">0</span><small>%</small></div>
+          <div class="bar"><span id="bar"></span></div>
+          <ol class="steps" id="steps"></ol>
+        </div>
+      </section>
+
+      <section class="page" data-page="done" hidden>
+        <div class="content centered">
+          <div class="check"><svg viewBox="0 0 52 52"><circle cx="26" cy="26" r="24"/><path d="m15 27 7 7 15-16"/></svg></div>
+          <h1 id="done-title"></h1>
+          <p class="lead" id="done-text"></p>
+        </div>
+        <footer class="actions">
+          <button type="button" class="button primary" data-action="finish" id="finish"></button>
+        </footer>
+      </section>
+
+      <section class="page" data-page="error" hidden>
+        <div class="content">
+          <p class="eyebrow error-eyebrow" data-i18n="Não foi possível continuar">Não foi possível continuar</p>
+          <h1 data-i18n="Algo deu errado">Algo deu errado</h1>
+          <p class="lead" id="error-text"></p>
+        </div>
+        <footer class="actions">
+          <button type="button" class="button ghost" data-action="close" data-i18n="Fechar">Fechar</button>
+          <button type="button" class="button primary" data-action="retry" id="retry" data-i18n="Tentar de novo">Tentar de novo</button>
+        </footer>
+      </section>
+    </main>
+  </div>
+</body>
+</html>

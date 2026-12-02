@@ -1,0 +1,16 @@
+# Resultados do build (o instalador é publicado nas Releases, não no repositório)
+/dist/
+
+# Compilação e ferramentas locais
+/app/target/
+/app/.toolchain/
+/app/compat-mod/target/
+/app/compat-mod/dist/
+/app/gen/schemas/
+
+# Sistema e editores
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
+*.tmp
