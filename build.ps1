@@ -71,7 +71,11 @@ try {
     finally {
         $stream.Dispose()
     }
-    Get-Item -LiteralPath (Join-Path $destination 'Liga Borderless.exe'), $installer
+    # latest.json: o app instalado lê este arquivo para saber se há versão nova. Anexe à release.
+    $manifest = Join-Path $PSScriptRoot 'dist\latest.json'
+    $hash = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
+    [System.IO.File]::WriteAllText($manifest, (ConvertTo-Json -Compress ([ordered]@{ version = $version; sha256 = $hash })))
+    Get-Item -LiteralPath (Join-Path $destination 'Liga Borderless.exe'), $installer, $manifest
 }
 finally {
     $env:Path = $previousPath
