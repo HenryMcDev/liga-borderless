@@ -49,8 +49,9 @@ try {
     # Formato: [executável][arquivos][índice JSON][início dos dados u64][tamanho do índice u64]["LBSETUP1"]
     $version = (Select-String -LiteralPath (Join-Path $project 'Cargo.toml') -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
     $installer = Join-Path $PSScriptRoot "dist\Liga-Borderless-Setup-$version.exe"
-    Copy-Item -LiteralPath (Join-Path $release 'liga-setup.exe') -Destination $installer -Force
-    $stream = [System.IO.File]::Open($installer, [System.IO.FileMode]::Append)
+    $setup = Join-Path $destination '..\liga-setup-interno.exe'
+    Copy-Item -LiteralPath (Join-Path $release 'liga-setup.exe') -Destination $setup -Force
+    $stream = [System.IO.File]::Open($setup, [System.IO.FileMode]::Append)
     try {
         $dataStart = [uint64]$stream.Position
         $entries = @()
@@ -71,6 +72,24 @@ try {
     finally {
         $stream.Dispose()
     }
+    # O arquivo distribuido e o inicializador, que leva o instalador e a DLL de que ele precisa.
+    # Formato: [inicializador][instalador][dll][tamanho do instalador u64][tamanho da dll u64]["LBLAUNC1"]
+    Copy-Item -LiteralPath (Join-Path $release 'liga-launcher.exe') -Destination $installer -Force
+    $inner = [System.IO.File]::ReadAllBytes($setup)
+    $library = [System.IO.File]::ReadAllBytes($loader)
+    $stream = [System.IO.File]::Open($installer, [System.IO.FileMode]::Append)
+    try {
+        $stream.Write($inner, 0, $inner.Length)
+        $stream.Write($library, 0, $library.Length)
+        $stream.Write([BitConverter]::GetBytes([uint64]$inner.Length), 0, 8)
+        $stream.Write([BitConverter]::GetBytes([uint64]$library.Length), 0, 8)
+        $stream.Write([System.Text.Encoding]::ASCII.GetBytes('LBLAUNC1'), 0, 8)
+    }
+    finally {
+        $stream.Dispose()
+    }
+    Remove-Item -LiteralPath $setup
+
     # latest.json: o app instalado lê este arquivo para saber se há versão nova. Anexe à release.
     $manifest = Join-Path $PSScriptRoot 'dist\latest.json'
     $hash = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()

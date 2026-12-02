@@ -474,6 +474,29 @@ fn validate_directory(directory: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Troca `target` por `temporary`. Arquivo igual fica como está; um diferente que esteja em
+/// uso (DLL carregada) não deixa sobrescrever, mas deixa renomear.
+fn replace_file(temporary: &Path, target: &Path) -> io::Result<()> {
+    if fs::read(target).is_ok_and(|current| fs::read(temporary).is_ok_and(|new| new == current)) {
+        return fs::remove_file(temporary);
+    }
+    if fs::rename(temporary, target).is_ok() {
+        return Ok(());
+    }
+    let old = old_name(target);
+    let _ = fs::remove_file(&old);
+    fs::rename(target, &old)?;
+    fs::rename(temporary, target).inspect_err(|_| {
+        let _ = fs::rename(&old, target);
+    })
+}
+
+fn old_name(target: &Path) -> PathBuf {
+    let mut name = target.as_os_str().to_owned();
+    name.push(".old");
+    PathBuf::from(name)
+}
+
 fn copy_with_progress(
     payload: &Payload,
     directory: &Path,
@@ -499,7 +522,7 @@ fn copy_with_progress(
         }
         output.sync_all()?;
         drop(output);
-        fs::rename(&temporary, &target).map_err(|error| {
+        replace_file(&temporary, &target).map_err(|error| {
             let _ = fs::remove_file(&temporary);
             io::Error::other(format!("Não foi possível substituir {}: {error}", entry.name))
         })?;
@@ -609,6 +632,10 @@ fn run_install(setup: &Setup, options: &Options) -> io::Result<()> {
     pacer.next(setup, 1, 5.0);
     let copied = copy_with_progress(&payload, &directory, setup)?;
 
+    for name in KNOWN_FILES {
+        let _ = fs::remove_file(old_name(&directory.join(name)));
+    }
+
     pacer.next(setup, 2, 82.0);
     let size = program_size()?;
     let mut source = fs::File::open(&payload.file)?.take(size);
@@ -665,7 +692,7 @@ fn run_uninstall(setup: &Setup, remove_data: bool) -> io::Result<()> {
 
     pacer.next(setup, 1, 18.0);
     for name in KNOWN_FILES {
-        for file in [directory.join(name), directory.join(format!("{name}.tmp"))] {
+        for file in [directory.join(name), directory.join(format!("{name}.tmp")), old_name(&directory.join(name))] {
             match fs::remove_file(&file) {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -796,17 +823,13 @@ fn schedule_self_cleanup() {
     let Ok(current) = std::env::current_exe() else {
         return;
     };
-    let is_temporary_copy = current
-        .file_name()
-        .is_some_and(|name| name.to_string_lossy().starts_with("liga-borderless-uninstall-"))
-        && current.parent() == Some(std::env::temp_dir().as_path());
-    if !is_temporary_copy {
+    let Some(folder) = current.parent().filter(|folder| is_temporary_copy(folder)) else {
         return;
-    }
+    };
     let script = format!(
-        "ping -n 3 127.0.0.1 >nul & rd /s /q \"{}\" & del /f /q \"{}\"",
+        "ping -n 3 127.0.0.1 >nul & rd /s /q \"{}\" & rd /s /q \"{}\"",
         uninstall_webview_folder().display(),
-        current.display()
+        folder.display()
     );
     let _ = std::process::Command::new("cmd.exe")
         .args(["/d", "/c"])
@@ -816,6 +839,10 @@ fn schedule_self_cleanup() {
         .spawn();
 }
 
+fn is_temporary_copy(folder: &Path) -> bool {
+    folder.parent() == Some(std::env::temp_dir().as_path())
+        && folder.file_name().is_some_and(|name| name.to_string_lossy().starts_with("liga-borderless-uninstall-"))
+}
 // ---------------------------------------------------------------------------------------
 // Início
 
@@ -823,13 +850,21 @@ fn schedule_self_cleanup() {
 /// a pasta temporária e reabre de lá, apontando para a pasta instalada.
 fn relaunch_from_temp(directory: &Path) -> io::Result<()> {
     let current = std::env::current_exe()?;
-    let temporary = std::env::temp_dir().join(format!("liga-borderless-uninstall-{}.exe", std::process::id()));
+    // Pasta própria, com a DLL que o desinstalador precisa para abrir.
+    let folder = std::env::temp_dir().join(format!("liga-borderless-uninstall-{}", std::process::id()));
+    fs::create_dir_all(&folder)?;
+    let temporary = folder.join("uninstall.exe");
     let size = program_size()?;
     io::copy(&mut fs::File::open(&current)?.take(size), &mut fs::File::create(&temporary)?)?;
+    let loader = current.with_file_name("WebView2Loader.dll");
+    if loader.is_file() {
+        fs::copy(loader, folder.join("WebView2Loader.dll"))?;
+    }
     std::process::Command::new(&temporary)
         .arg("--uninstall")
         .arg("--dir")
         .arg(directory)
+        .current_dir(&folder)
         .creation_flags(0x0000_0008) // DETACHED_PROCESS
         .spawn()?;
     Ok(())
@@ -858,9 +893,8 @@ fn clean_old_uninstallers() {
     let current = std::env::current_exe().ok();
     for entry in fs::read_dir(std::env::temp_dir()).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with("liga-borderless-uninstall-webview-") {
+        if name.starts_with("liga-borderless-uninstall-") && Some(entry.path().as_path()) != current.as_deref().and_then(Path::parent) {
             let _ = fs::remove_dir_all(entry.path());
-        } else if name.starts_with("liga-borderless-uninstall-") && name.ends_with(".exe") && Some(entry.path()) != current {
             let _ = fs::remove_file(entry.path());
         }
     }
@@ -950,6 +984,19 @@ mod tests {
         assert!(mods_in_profile(&root.path().join("ausente.json")).is_empty());
     }
 
+    #[test]
+    fn replaces_a_file_that_is_in_use() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let folder = tempfile::tempdir().unwrap();
+        let target = folder.path().join("loader.dll");
+        let temporary = folder.path().join("loader.dll.tmp");
+        fs::write(&target, b"old").unwrap();
+        fs::write(&temporary, b"new").unwrap();
+        // Compartilha leitura e renomear/apagar, mas não escrita, como uma DLL carregada.
+        let _open = fs::OpenOptions::new().read(true).share_mode(0x1 | 0x4).open(&target).unwrap();
+        replace_file(&temporary, &target).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+    }
     #[test]
     fn startup_command_matches_the_app_format() {
         assert_eq!(

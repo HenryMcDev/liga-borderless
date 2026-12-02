@@ -85,7 +85,11 @@ pub fn install(release: &Release) -> io::Result<()> {
     let file: PathBuf =
         std::env::temp_dir().join(format!("Liga-Borderless-Setup-{}.exe", release.version));
     fs::write(&file, bytes)?;
-    Command::new(file).arg("--update").spawn().map(|_| ())
+    Command::new(file)
+        .arg("--update")
+        .current_dir(std::env::temp_dir())
+        .spawn()
+        .map(|_| ())
 }
 
 #[cfg(test)]
