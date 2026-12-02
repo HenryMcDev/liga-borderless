@@ -4,7 +4,6 @@
 
 <br>
 
-<a href="https://github.com/HenryMcDev/liga-borderless/releases/latest"><img src="https://img.shields.io/github/v/release/HenryMcDev/liga-borderless?style=for-the-badge&label=vers%C3%A3o&color=ff2e45&labelColor=12141a" alt="Versão"></a>
 <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-ff2e45?style=for-the-badge&logo=windows11&logoColor=white&labelColor=12141a" alt="Windows 10 e 11">
 <img src="https://img.shields.io/badge/feito%20com-Rust%20%2B%20Tauri-ff2e45?style=for-the-badge&logo=rust&logoColor=white&labelColor=12141a" alt="Feito com Rust e Tauri">
 <a href="LICENSE"><img src="https://img.shields.io/badge/licen%C3%A7a-GPLv2-ff2e45?style=for-the-badge&labelColor=12141a" alt="Licença GPLv2"></a>
