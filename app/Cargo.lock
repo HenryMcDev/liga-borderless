@@ -1793,8 +1793,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "ligagame"
-version = "0.2.1"
+name = "ligaborderless"
+version = "0.3.0"
 dependencies = [
  "base64 0.23.1",
  "png",

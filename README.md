@@ -34,7 +34,7 @@ lembra a escolha para as próximas vezes e faz tudo isso quietinho na bandeja.
 <td width="50%" valign="top">
 
 **⚡ Um clique, tela cheia**<br>
-O botão **Ativar tela cheia** tira as bordas, ocupa o monitor inteiro e já deixa o jogo programado para abrir assim sempre.
+A chave **Sem bordas** tira as bordas, ocupa o monitor inteiro e já deixa o jogo programado para abrir assim sempre.
 
 **🎮 Seus jogos aparecem sozinhos**<br>
 Steam, Epic, GOG, Ubisoft Connect, EA app, Battle.net e Xbox/Game Pass, com capas.
@@ -42,8 +42,8 @@ Steam, Epic, GOG, Ubisoft Connect, EA app, Battle.net e Xbox/Game Pass, com capa
 **▶️ Jogue direto do app**<br>
 O botão **Jogar** abre pela loja certa. Se o jogo estiver programado, ele já abre sem bordas.
 
-**🖥️ Do seu jeito em cada jogo**<br>
-Monitor fixo, resolução personalizada centralizada e "manter sempre no topo".
+**🪟 Modo janela**<br>
+Para jogos antigos (DirectX 9 e 10) que só abrem em tela cheia. Apenas para jogos offline.
 
 **🖱️ Mouse preso na janela**<br>
 Em configurações com vários monitores, o cursor não escapa para a outra tela no meio da partida.
@@ -63,8 +63,8 @@ Escolha entre desligado, só os favoritos ou todos os jogos detectados.
 **🔔 Bandeja inteligente**<br>
 O menu perto do relógio lista os jogos abertos e liga ou desliga a tela cheia de cada um.
 
-**📊 Estatísticas**<br>
-Tempo em tela cheia, ativações e ranking dos seus jogos.
+**📥 Fácil de adicionar**<br>
+Escolha entre os apps abertos, procure o `.exe` ou arraste-o para a janela.
 
 **🌗 Claro, escuro e automático**<br>
 Com uma transição em círculo a cada troca. O automático segue o tema do Windows.
@@ -83,7 +83,7 @@ Exporte o perfil com capas para outro PC. Painel em português e inglês.
 
 <div align="center">
 
-| 1️⃣ Abra o jogo | 2️⃣ Clique em **Ativar tela cheia** | 3️⃣ Pronto |
+| 1️⃣ Abra o jogo | 2️⃣ Ligue a chave **Sem bordas** | 3️⃣ Pronto |
 |:---:|:---:|:---:|
 | Pelo launcher ou pelo botão **▶ Jogar** do card | As bordas somem e o jogo ocupa o monitor | Nas próximas vezes ele abre em tela cheia sozinho |
 
@@ -111,7 +111,7 @@ Exporte o perfil com capas para outro PC. Painel em português e inglês.
 | WebView2 | Já vem no Windows 11 e nas versões atuais do Windows 10 |
 | Espaço | Cerca de 16 MB |
 
-**Atualizar:** quando houver versão nova, o botão **Atualizar** aparece no menu lateral, acima da troca de tema. Um clique baixa o instalador, fecha o app, atualiza e abre de novo. Quem tem a 0.1.0 precisa rodar o instalador novo manualmente uma vez.
+**Atualizar:** quando houver versão nova, o botão **Atualizar** aparece na barra do topo. Um clique baixa o instalador, fecha o app, atualiza e abre de novo. Quem tem a 0.1.0 precisa rodar o instalador novo manualmente uma vez.
 
 **Desinstalar:** pelo **Configurações > Aplicativos** do Windows. O desinstalador remove o app, os atalhos, o registro, a inicialização automática, o cache e o modo compatibilidade que tiver sido instalado nos jogos. Os seus dados também saem, se você deixar a opção marcada.
 
@@ -130,7 +130,6 @@ Exporte o perfil com capas para outro PC. Painel em português e inglês.
 <td width="50%"><img src="assets/readme/app-configuracoes.png" alt="Configurações"></td>
 </tr>
 <tr>
-<td width="50%"><img src="assets/readme/app-estatisticas.png" alt="Estatísticas"></td>
 <td width="50%"><img src="assets/readme/instalador.png" alt="Instalador do Liga Borderless"></td>
 </tr>
 </table>
@@ -164,15 +163,14 @@ Exporte o perfil com capas para outro PC. Painel em português e inglês.
 <a id="personalize"></a>
 <img src="assets/readme/titulo-personalize.svg" alt="Personalize" width="100%">
 
-No menu **⋯** de cada jogo:
+Nos ajustes de cada jogo:
 
 | Opção | O que faz |
 |---|---|
-| **Modo de janela** | Preencher o monitor, manter o tamanho, preencher e manter no topo ou **resolução personalizada** centralizada |
-| **Monitor** | Fixa em qual tela o jogo fica |
 | **Prender o mouse** | O cursor não sai da janela enquanto o jogo está em foco |
-| **Escolher capa** | Qualquer imagem PNG ou JPEG |
+| **Modo janela** | Para jogos DirectX 9 e 10 que só abrem em tela cheia |
 | **Modo compatibilidade** | Para jogos que desfazem o modo sem bordas |
+| **Escolher capa** | Qualquer imagem PNG ou JPEG |
 | **Ocultar jogo** | Tira da lista algo detectado por engano |
 
 Em **Configurações**: iniciar com o Windows, o que o **X** faz (ir para a bandeja ou fechar o app), avisos, atalho global, idioma, tema, capas e backup do perfil.
@@ -185,7 +183,7 @@ Em **Configurações**: iniciar com o Windows, o que o **X** faz (ir para a band
 - **Sem conta, sem anúncios, sem telemetria.** Tudo fica no seu PC, em `%LOCALAPPDATA%\LigaGame`.
 - **O app usa a internet** para baixar capas (Steam, ou Capas online, que vem desligado) e para consultar no GitHub se existe versão nova (ao abrir e uma vez por dia). A atualização só é baixada quando você clica. Nas capas online, só o nome do jogo é enviado.
 - **Não mexe dentro dos jogos.** O modo sem bordas muda só o estilo da janela, pelo próprio Windows.
-- **O modo compatibilidade é a única exceção** e tem travas no código: só é instalado quando você pede, é recusado em jogos online e em qualquer jogo com anti-cheat (Easy Anti-Cheat, BattlEye, Vanguard e outros) e só remove arquivos com a marca do Liga Borderless.
+- **O Modo janela e o modo compatibilidade são as exceções** (colocam um arquivo na pasta do jogo) e têm travas no código: só é instalado quando você pede, é recusado em jogos online e em qualquer jogo com anti-cheat (Easy Anti-Cheat, BattlEye, Vanguard e outros) e só remove arquivos com a marca do Liga Borderless.
 - **Instala sem administrador** e o desinstalador apaga só o que o instalador criou.
 
 <br>
@@ -202,7 +200,7 @@ O modo sem bordas só muda o estilo da janela pelo Windows, como você faria arr
 <details>
 <summary><b>O jogo voltou a ter bordas sozinho. E agora?</b></summary>
 <br>
-Alguns jogos refazem a janela o tempo todo. Abra o menu <b>⋯</b> do card e use o <b>Modo compatibilidade</b> (só para jogos single-player).
+Alguns jogos refazem a janela o tempo todo. Abra os ajustes do card e use o <b>Modo janela</b> ou o <b>Modo compatibilidade</b> (só para jogos single-player).
 </details>
 
 <details>

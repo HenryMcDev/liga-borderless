@@ -62,6 +62,10 @@ Regras aplicadas no código:
 - Também é recusada se o executável não importar `dinput8.dll` ou se já existir outro `dinput8.dll` na pasta.
 - A remoção só apaga arquivos com a marca do Liga Borderless.
 
+## Modo janela
+
+Para jogos que só abrem em tela cheia exclusiva. O mod (`app/window-mod/`) entra como `d3d9.dll` no DirectX 9, forçando a criação e o `Reset` do dispositivo em janela, e como `dinput8.dll` nos jogos que criam a tela pela DXGI, trocando `CreateDXGIFactory` na tabela de importações. Em ambos, deixa a janela sem bordas cobrindo o monitor. Segue os mesmos bloqueios do modo compatibilidade e não sobrescreve arquivos de outros mods. DirectX 8, DirectDraw, OpenGL e Vulkan não são cobertos.
+
 ## Capas online
 
 Desligadas por padrão. Para jogos de outras lojas, o app procura o nome na loja Steam (sem chave) e usa a capa vertical oficial. Se não achar e houver uma chave da SteamGridDB (de cada usuário), procura lá, aceitando só nomes iguais ou que comecem com o outro. Só o nome do jogo é enviado; as imagens ficam em cache, e uma busca sem resultado só se repete depois de 7 dias.

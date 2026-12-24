@@ -1,0 +1,26 @@
+[package]
+name = "ligaborderless-window"
+version = "1.0.0"
+edition = "2021"
+description = "Liga Borderless: mod que inicia jogos DirectX 9 e 10 em janela sem bordas."
+
+[lib]
+name = "window"
+path = "src/lib.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation", "Win32_Security", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader",
+  "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_Memory",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1

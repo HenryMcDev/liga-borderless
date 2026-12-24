@@ -555,6 +555,8 @@ impl Pacer {
 
 const MOD_FILE: &str = "dinput8.dll";
 const MOD_MARKER: &[u8] = b"LIGA-BORDERLESS-COMPAT-MOD-V1";
+const WINDOW_FILE: &str = "d3d9.dll";
+const WINDOW_MARKER: &[u8] = b"LIGA-BORDERLESS-WINDOW-V1";
 
 fn profile_folder() -> PathBuf {
     local_app_data().join("LigaGame")
@@ -579,9 +581,14 @@ fn mods_in_profile(profile: &Path) -> Vec<PathBuf> {
         .into_iter()
         .flatten()
         .filter_map(|game| game["Path"].as_str())
-        .filter_map(|path| Path::new(path.trim_start_matches(r"\\?\")).parent().map(|folder| folder.join(MOD_FILE)))
+        .filter_map(|path| Path::new(path.trim_start_matches(r"\\?\")).parent())
+        .flat_map(|folder| [folder.join(MOD_FILE), folder.join(WINDOW_FILE)])
         .filter(|file| {
-            fs::read(file).is_ok_and(|content| content.windows(MOD_MARKER.len()).any(|window| window == MOD_MARKER))
+            fs::read(file).is_ok_and(|content| {
+                [MOD_MARKER, WINDOW_MARKER]
+                    .iter()
+                    .any(|marker| content.windows(marker.len()).any(|window| window == *marker))
+            })
         })
         .collect();
     found.sort();

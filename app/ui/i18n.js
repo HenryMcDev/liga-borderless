@@ -7,6 +7,216 @@
   const lang = stored === "pt" || stored === "en" ? stored : detected;
 
   const en = {
+    "Executando":
+      "Running",
+    "Emulador":
+      "Emulator",
+    "Se o jogo desfizer o modo sem bordas.":
+      "If the game undoes borderless mode.",
+    "É um jogo offline: instalar":
+      "It is an offline game: install",
+    "Mod instalado na pasta do jogo. Desligue a chave para remover.":
+      "Mod installed in the game folder. Turn the switch off to remove it.",
+    "Instala um mod na pasta do jogo para mantê-lo sem bordas. Nunca use em jogos online: a conta pode ser banida.":
+      "Installs a mod in the game folder to keep it borderless. Never use it in online games: your account can be banned.",
+    "Ligado pelo Automático. Para desligar, mude o Automático no topo.":
+      "On because of Automatic. To turn it off, change Automatic at the top.",
+    "Ligado porque é favorito. Para desligar, tire a estrela ou mude o Automático no topo.":
+      "On because it is a favorite. To turn it off, remove the star or change Automatic at the top.",
+    "Steam, Epic e outras lojas":
+      "Steam, Epic and other stores",
+    "Sem bordas":
+      "Borderless",
+    "Em janela":
+      "Windowed",
+    "Desligado":
+      "Off",
+    "⚠ Jogo em {0}":
+      "⚠ Game at {0}",
+    "⚠ Confira: {0}":
+      "⚠ Check: {0}",
+    "Mude para {0} nas opções de vídeo do jogo.":
+      "Change it to {0} in the game's video options.",
+    "Reabra o jogo":
+      "Restart the game",
+    "Vai abrir sem bordas":
+      "Will open borderless",
+    "Aberto":
+      "Running",
+    "{0} sem bordas":
+      "{0} borderless",
+    "Também abertos, fora da lista:":
+      "Also open, not on the list:",
+    "Também abertos, fora da lista":
+      "Also open, not on the list",
+    "Biblioteca":
+      "Library",
+    "Buscar jogo":
+      "Search games",
+    "Fechar":
+      "Close",
+    "Nenhum app novo detectado.":
+      "No new apps detected.",
+    "Não apareceu?":
+      "Not listed?",
+    "Arraste o arquivo .exe do jogo para cá":
+      "Drop the game's .exe file here",
+    "Procurar arquivo":
+      "Browse for file",
+    "Jogo adicionado.":
+      "Game added.",
+    "O cursor não sai do jogo.":
+      "The cursor stays in the game.",
+    "Deixa a imagem nítida. Vale na próxima abertura.":
+      "Keeps the image sharp. Applies on next launch.",
+    "Se o jogo só abrir em tela cheia.":
+      "If the game only opens in full screen.",
+    "Abertos agora":
+      "Open right now",
+    "Algum destes é um jogo? Adicione com um clique.":
+      "Is any of these a game? Add it with one click.",
+    "Adicionar":
+      "Add",
+    "{0} foi adicionado.":
+      "{0} was added.",
+    "Não é um jogo":
+      "Not a game",
+    "Este programa não está mais aberto.":
+      "This program is no longer open.",
+    "O emulador já está aberto":
+      "The emulator is already open",
+    "Abrir":
+      "Open",
+    "Tela cheia":
+      "Fullscreen",
+    "Sem jogo":
+      "No game",
+    "Regra geral":
+      "General rule",
+    "Automático: basta abrir um jogo":
+      "Automatic: just open a game",
+    "Os jogos do {0} vão abrir em tela cheia.":
+      "{0} games will open in fullscreen.",
+    "Emuladores":
+      "Emulators",
+    "Nenhum jogo aberto":
+      "No game open",
+    "Emulador fechado":
+      "Emulator closed",
+    "Este jogo requer o modo Compatibilidade":
+      "This game requires Compatibility mode",
+    "Modo de tela cheia":
+      "Fullscreen mode",
+    "Recomendado":
+      "Recommended",
+    "Não altera os arquivos do jogo.":
+      "Doesn't change the game's files.",
+    "Compatibilidade":
+      "Compatibility",
+    "Use se o modo Padrão não funcionar.":
+      "Use it if Standard mode doesn't work.",
+    "⚠ Somente para jogos offline":
+      "⚠ Offline games only",
+    "Um arquivo será adicionado à pasta do jogo. Em jogos online, sua conta pode ser banida.":
+      "A file will be added to the game folder. In online games your account could be banned.",
+    "Confirmo que jogo este título offline":
+      "I confirm I play this title offline",
+    "O que é isso?":
+      "What is this?",
+    "O modo Padrão tira as bordas e ajusta a janela do jogo ao tamanho do monitor. Alguns jogos desfazem esse ajuste. Para eles existem o Modo janela e o modo Compatibilidade, que fazem o mesmo de dentro do jogo. Você pode desligá-los depois na chave do jogo ou no ícone de ajustes.":
+      "Standard mode removes the borders and fits the game window to the monitor. Some games undo that. For them there are Window mode and Compatibility mode, which do the same from inside the game. You can turn them off later with the game's switch or in the settings icon.",
+    "Cancelar":
+      "Cancel",
+    "Ativar":
+      "Turn on",
+    "Entendi":
+      "Got it",
+    "Modo Compatibilidade ativado. Feche e abra o jogo para concluir.":
+      "Compatibility mode is on. Close and reopen the game to finish.",
+    "Modo Compatibilidade ativado. Abra o jogo: ele já vai entrar em tela cheia.":
+      "Compatibility mode is on. Open the game: it will start in fullscreen.",
+    "Como você quer colocar este jogo em tela cheia?":
+      "How do you want to make this game fullscreen?",
+    "Este jogo não aceita o jeito simples. Só o jeito reforçado resolve.":
+      "This game doesn't accept the simple way. Only the reinforced way works.",
+    "Recomendado: comece por aqui":
+      "Recommended: start here",
+    "Jeito simples":
+      "Simple way",
+    "Não mexe nos arquivos do jogo. É seguro em qualquer jogo.":
+      "Doesn't touch the game's files. Safe for any game.",
+    "Jeito reforçado":
+      "Reinforced way",
+    "Para quando o jeito simples não funciona.":
+      "For when the simple way doesn't work.",
+    "⚠ Só para jogos sem internet":
+      "⚠ Offline games only",
+    "Você joga este jogo sozinho, sem internet?":
+      "Do you play this game alone, without internet?",
+    "O jeito reforçado (Modo compatibilidade) coloca um arquivo na pasta do jogo. Em jogo online, isso pode banir a sua conta.":
+      "The reinforced way (Compatibility mode) puts a file in the game folder. In an online game this can get your account banned.",
+    "Sim, jogo sozinho":
+      "Yes, I play alone",
+    "Ativar o jeito reforçado":
+      "Turn on the reinforced way",
+    "Não, é online ou não sei":
+      "No, it's online or I'm not sure",
+    "Não mudar nada no jogo":
+      "Don't change anything in the game",
+    "Pronto! Agora feche o jogo e abra de novo.":
+      "Done! Now close the game and open it again.",
+    "Pronto! Abra o jogo: ele já vai entrar em tela cheia.":
+      "Done! Open the game: it will start in fullscreen.",
+    "Falta um passo":
+      "One step left",
+    "Como ativar a tela cheia?":
+      "How should fullscreen be turned on?",
+    "A tela cheia normal serve para a maioria dos jogos. Use o Modo compatibilidade se o jogo desfizer a tela cheia.":
+      "Normal fullscreen works for most games. Use Compatibility mode if the game undoes fullscreen.",
+    "Tela cheia normal":
+      "Normal fullscreen",
+    "Feche o jogo e abra de novo para ele usar a resolução do monitor.":
+      "Close the game and open it again so it uses the monitor resolution.",
+    "Reabra o jogo para ficar nítido":
+      "Reopen the game for a sharp image",
+    "Este jogo precisa do Modo compatibilidade":
+      "This game needs Compatibility mode",
+    "Ele desfaz a tela cheia sozinho. O Modo compatibilidade resolve isso por dentro do jogo.":
+      "It undoes fullscreen on its own. Compatibility mode fixes this from inside the game.",
+    "Use somente em jogos offline (single-player). Nunca em jogos online: a conta pode ser banida.":
+      "Use it only in offline (single-player) games. Never in online games: your account could be banned.",
+    "É offline: ativar":
+      "It's offline: turn on",
+    "Agora não":
+      "Not now",
+    "Precisa do Modo compatibilidade":
+      "Needs Compatibility mode",
+    "Modo compatibilidade ativado. Feche o jogo e abra de novo.":
+      "Compatibility mode is on. Close the game and open it again.",
+    "Modo compatibilidade ativado. Abra o jogo: ele já vai entrar em tela cheia.":
+      "Compatibility mode is on. Open the game: it will start in fullscreen.",
+    "Este jogo precisa do Modo compatibilidade. Abra o Liga Borderless e clique em Resolver.":
+      "This game needs Compatibility mode. Open Liga Borderless and click Fix it.",
+    "Resolver":
+      "Fix it",
+    "Usar a resolução do monitor":
+      "Use the monitor resolution",
+    "Ajusta a configuração do jogo para a imagem não ficar borrada. Vale na próxima vez que o jogo abrir.":
+      "Changes the game's settings so the image isn't blurry. Applies the next time the game opens.",
+    "O jogo vai abrir na resolução do monitor.":
+      "The game will open at the monitor resolution.",
+    "Resolução anterior do jogo restaurada.":
+      "The game's previous resolution was restored.",
+    "Ainda não é possível ajustar a resolução deste jogo.":
+      "This game's resolution can't be adjusted yet.",
+    "Abra o jogo uma vez e salve as opções de vídeo antes de ativar.":
+      "Open the game once and save its video options before turning this on.",
+    "Neste jogo, o ajuste automático só funciona em monitores 1920×1080 ou 1280×720.":
+      "For this game, automatic adjustment only works on 1920×1080 or 1280×720 monitors.",
+    "Feche o jogo para voltar à resolução anterior.":
+      "Close the game to restore the previous resolution.",
+    "O arquivo de vídeo do jogo está em um formato desconhecido e não foi alterado.":
+      "The game's video file has an unknown format and wasn't changed.",
     // Navegação e cabeçalhos
     "Meus jogos": "My games",
     "Estatísticas": "Statistics",
@@ -116,6 +326,33 @@
     "Escolher capa": "Choose cover",
     "Ocultar jogo": "Hide game",
     "Modo compatibilidade": "Compatibility mode",
+    "Modo janela": "Window mode",
+    "Escolha o executável": "Pick the executable",
+    "Arquivo": "File",
+    "Vídeo": "Graphics",
+    "Estado": "Status",
+    "Não identificado": "Unknown",
+    "Sem bordas ativo": "Borderless on",
+    "Use se o jogo só abrir em tela cheia. Vale mesmo com o app fechado.": "Use it if the game only runs in fullscreen. Works even with the app closed.",
+    "← Voltar aos jogos": "← Back to games",
+    "Seções": "Sections",
+    "O jogo fica sem bordas, na resolução do monitor onde estiver.": "The game goes borderless, at the resolution of the monitor it is on.",
+    "Nenhum. Oculte pelo ícone de ajustes do card.": "None. Hide games from the settings icon on the card.",
+    "Janela": "Window",
+    "Durante o jogo": "While playing",
+    "Abrir sempre sem bordas": "Always open borderless",
+    "Ligado: o jogo abre em janela sem bordas, mesmo com o Liga Borderless fechado. Desligue para voltar ao normal.":
+      "On: the game opens in a borderless window, even with Liga Borderless closed. Turn it off to go back to normal.",
+    "Para jogos sem opção de janela. Instala um mod na pasta do jogo. O Windows pode pedir permissão de administrador.":
+      "For games with no window option. Installs a mod in the game folder. Windows may ask for administrator permission.",
+    "Modo janela ligado. Abra o jogo para aplicar.": "Window mode is on. Open the game to apply it.",
+    "Modo janela desligado. O jogo volta a abrir como antes.": "Window mode is off. The game opens as before.",
+    "Feche o jogo e tente novamente.": "Close the game and try again.",
+    "A permissão de administrador não foi concedida. Nada foi alterado.": "Administrator permission was not granted. Nothing changed.",
+    "O jogo abre em janela sem bordas. Remova se ele apresentar problemas.":
+      "The game opens in a borderless window. Remove it if the game has problems.",
+    "Para jogos que só abrem em tela cheia e não têm a opção de janela. Instala um mod na pasta do jogo, que passa a abrir em janela sem bordas. Jogos online e com anti-cheat são bloqueados.":
+      "For games that only run in fullscreen and have no window option. Installs a mod in the game folder so it opens in a borderless window. Online games and games with anti-cheat are blocked.",
     "Este é um jogo single-player. Entendo que o mod fica na pasta do jogo e nunca deve ser usado em jogos online.":
       "This is a single-player game. I understand the mod stays in the game folder and must never be used in online games.",
     "O mod está na pasta do jogo e mantém a janela sem bordas por dentro dele. Remova se o jogo apresentar problemas.":
@@ -181,7 +418,7 @@
     "Procurar agora": "Scan now",
     "Buscando…": "Searching…",
     "Jogos ocultos": "Hidden games",
-    "Nenhum. Oculte pelo menu ⋯ do card.": "None. Hide one from a card's ⋯ menu.",
+    "Nenhum. Oculte pelo ícone de ajustes do card.": "None. Hide one from a card's settings icon.",
     "1 jogo oculto.": "1 hidden game.",
     "{0} jogos ocultos.": "{0} hidden games.",
     "Mostrar": "Show",

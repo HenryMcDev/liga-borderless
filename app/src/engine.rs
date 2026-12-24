@@ -31,6 +31,17 @@ struct Game {
     height: u32,
     lock_cursor: bool,
     hidden: bool,
+    /// Manter a resolução interna do jogo igual à do monitor.
+    native_resolution: bool,
+    /// Valor que o jogo tinha antes, para devolver ao desligar a opção.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    previous_mode: Option<u32>,
+    /// O usuário desligou o ajuste; ativar a tela cheia não o religa.
+    native_declined: bool,
+    /// Método aprendido: este jogo só cobre o monitor se for maximizado.
+    learned_maximize: bool,
+    /// Aprendido: o jogo desfez a tela cheia por fora.
+    refused: bool,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -76,6 +87,14 @@ pub struct GameStats {
     last_session: Option<String>,
 }
 
+/// Programa aberto que parece um jogo e ainda não está na lista.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Suggestion {
+    id: String,
+    title: String,
+}
+
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Card {
@@ -94,10 +113,26 @@ pub struct Card {
     seconds: u64,
     last_session: Option<String>,
     compat: bool,
+    /// Versão do DirectX, para distinguir versões do mesmo jogo.
+    graphics: Option<&'static str>,
+    /// Modo janela: `None` quando não se aplica ao jogo; senão, se está instalado.
+    window_mode: Option<bool>,
     monitor: Option<String>,
     width: u32,
     height: u32,
     lock_cursor: bool,
+    /// O jogo desfez a tela cheia todas as vezes.
+    stuck: bool,
+    needs_compat: bool,
+    /// Nome do emulador, quando o executável é um emulador conhecido.
+    emulator: Option<&'static str>,
+    /// Jogo aberto dentro do emulador.
+    playing: Option<String>,
+    /// `None` quando o app não sabe ajustar a resolução deste jogo.
+    native_resolution: Option<bool>,
+    resolution_pending: bool,
+    /// Jogo aberto numa resolução diferente da do monitor.
+    mismatch: Option<windows::Mismatch>,
 }
 
 #[derive(Clone, Serialize)]
@@ -105,6 +140,7 @@ pub struct Card {
 pub struct Dashboard {
     live: Vec<Card>,
     library: Vec<Card>,
+    suggestions: Vec<Suggestion>,
     active: usize,
     pub(crate) minimize_to_tray: bool,
     disable_auto_apply: bool,
@@ -152,9 +188,13 @@ pub enum Change {
     Automation { value: u8 },
     GameAutomation { id: String, value: bool },
     Compat { id: String, value: bool },
+    WindowMode { id: String, value: bool },
     Monitor { id: String, value: Option<String> },
     Resolution { id: String, width: u32, height: u32 },
     CursorLock { id: String, value: bool },
+    NativeResolution { id: String, value: bool },
+    Retry { id: String },
+    Suggestion { id: String, accept: bool },
     Hide { id: String, value: bool },
     HideInstalled { id: String, value: bool },
     Language { value: String },
@@ -165,12 +205,18 @@ pub struct Engine {
     pub profile: Profile,
     path: PathBuf,
     windows: Vec<Window>,
+    suggested: Vec<Window>,
+    game_like: HashMap<String, bool>,
     installed_directories: Vec<String>,
     active: HashMap<String, Snapshot>,
     attempted: HashMap<String, Window>,
     pending_auto: HashMap<String, (WindowLayout, Instant)>,
     /// Mod de compatibilidade instalado, por caminho normalizado do executável.
     compat: HashMap<String, bool>,
+    /// Jogos que só ficam sem bordas com o mod, por caminho (calculado uma vez).
+    needs_mod: HashMap<String, bool>,
+    /// DirectX e Modo janela por caminho normalizado (o executável é lido uma vez).
+    graphics: HashMap<String, (Option<&'static str>, Option<Vec<PathBuf>>)>,
     accounted: Instant,
     saved: Instant,
     dirty: bool,
@@ -179,6 +225,16 @@ pub struct Engine {
     error: Option<String>,
     /// Títulos dos jogos que a automação colocou em tela cheia, para os avisos do Windows.
     notices: Vec<String>,
+    /// Janelas que já geraram o aviso de tela cheia recusada.
+    warned: HashSet<String>,
+    refusals: Vec<String>,
+    /// Resolução errada por janela: desde quando e se o aviso já saiu.
+    mismatches: HashMap<String, (windows::Mismatch, Instant, bool)>,
+    mismatch_notices: Vec<(String, windows::Mismatch)>,
+    /// Janelas de emulador colocadas em tela cheia com um jogo aberto.
+    emulated: HashSet<String>,
+    /// Janelas principais minimizadas enquanto o emulador roda um jogo, por processo.
+    tucked: HashMap<u32, Vec<Window>>,
 }
 
 impl Engine {
@@ -194,11 +250,15 @@ impl Engine {
             profile,
             path,
             windows: Vec::new(),
+            suggested: Vec::new(),
+            game_like: HashMap::new(),
             installed_directories: Vec::new(),
             active: HashMap::new(),
             attempted: HashMap::new(),
             pending_auto: HashMap::new(),
             compat: HashMap::new(),
+            needs_mod: HashMap::new(),
+            graphics: HashMap::new(),
             accounted: Instant::now(),
             saved: Instant::now(),
             dirty: false,
@@ -206,6 +266,12 @@ impl Engine {
             startup_enabled: crate::startup::enabled(),
             error: None,
             notices: Vec::new(),
+            warned: HashSet::new(),
+            refusals: Vec::new(),
+            mismatches: HashMap::new(),
+            mismatch_notices: Vec::new(),
+            emulated: HashSet::new(),
+            tucked: HashMap::new(),
         })
     }
 
@@ -242,6 +308,225 @@ impl Engine {
 
     pub fn take_notices(&mut self) -> Vec<String> {
         std::mem::take(&mut self.notices)
+    }
+
+    /// Separa, entre as janelas abertas, as que parecem jogos ainda desconhecidos.
+    fn suggest(&mut self, windows: &[Window]) {
+        let mut seen = HashSet::new();
+        let mut suggested = Vec::new();
+        for window in windows {
+            let Some(path) = window.path.as_deref() else {
+                continue;
+            };
+            let key = window.key.to_lowercase();
+            if self.game_index(window).is_some()
+                || self.is_game_window(window)
+                || PROGRAMS.contains(&key.as_str())
+                || SHELL.contains(&key.as_str())
+                || key.contains("launcher")
+                || !seen.insert(window_path(path))
+            {
+                continue;
+            }
+            let likely = *self
+                .game_like
+                .entry(window_path(path))
+                .or_insert_with(|| crate::compat::looks_like_game(std::path::Path::new(path)));
+            if likely {
+                suggested.push(window.clone());
+            }
+        }
+        self.suggested = suggested;
+    }
+
+    /// Guarda o executável do emulador na primeira vez que ele é visto aberto, para o card
+    /// continuar na lista (com o botão Abrir) depois que ele fechar.
+    fn remember_emulators(&mut self, windows: &[Window]) {
+        for window in windows {
+            if window.path.is_none() || crate::emulators::find(&window.key).is_none() {
+                continue;
+            }
+            let index = self.ensure_game(window);
+            let game = &mut self.profile.games[index];
+            // O emulador pode ter sido movido ou atualizado para outra pasta.
+            if game.category != 1 || game.path != window.path {
+                game.category = 1;
+                game.path.clone_from(&window.path);
+                self.dirty = true;
+            }
+        }
+        if let Err(error) = self.save() {
+            self.error = Some(format!("Falha ao salvar o perfil: {error}"));
+        }
+    }
+
+    /// Ao começar um jogo, a janela principal do emulador vai para a barra de tarefas; ao
+    /// terminar, volta. Só age na mudança: se a pessoa a restaurar, ela fica.
+    fn tuck_emulators(&mut self, windows: &[Window]) {
+        let running: HashSet<u32> = windows
+            .iter()
+            .filter(|window| {
+                playing_in_emulator(window)
+                    && crate::emulators::find(&window.key)
+                        .is_some_and(|emulator| emulator.separate_window)
+            })
+            .map(|window| window.pid)
+            .collect();
+        for &pid in &running {
+            self.tucked.entry(pid).or_insert_with(|| {
+                let main: Vec<Window> = windows
+                    .iter()
+                    .filter(|window| {
+                        window.pid == pid && !playing_in_emulator(window) && !window.minimized()
+                    })
+                    .cloned()
+                    .collect();
+                main.iter().for_each(Window::minimize);
+                main
+            });
+        }
+        self.tucked.retain(|pid, main| {
+            let playing = running.contains(pid);
+            if !playing {
+                main.iter().for_each(Window::unminimize);
+            }
+            playing
+        });
+    }
+
+    /// O jogo do emulador terminou: a janela volta ao normal (senão o menu do emulador fica
+    /// sem barra de título, sem como fechar) e o próximo jogo pode entrar em tela cheia.
+    fn release_finished_games(&mut self) {
+        self.emulated.retain(|id| self.active.contains_key(id));
+        let finished: Vec<String> = self
+            .emulated
+            .iter()
+            .filter(|id| {
+                !self
+                    .windows
+                    .iter()
+                    .any(|window| window.id() == **id && playing_in_emulator(window))
+            })
+            .cloned()
+            .collect();
+        for id in finished {
+            let Some(snapshot) = self.active.get(&id) else {
+                continue;
+            };
+            // Janela ocupada: tenta de novo na próxima varredura.
+            if snapshot.restore().is_ok() {
+                self.active.remove(&id);
+                self.attempted.remove(&id);
+                self.emulated.remove(&id);
+            }
+        }
+    }
+
+    /// Guarda o que funcionou (ou não) em cada jogo, para acertar de primeira na próxima vez.
+    fn learn(&mut self) {
+        let results: Vec<_> = self
+            .active
+            .values()
+            .filter(|snapshot| snapshot.gave_up || snapshot.confirmed && snapshot.used_maximize)
+            .map(|snapshot| (snapshot.window.clone(), snapshot.gave_up))
+            .collect();
+        for (window, refused) in results {
+            let Some(index) = self.game_index(&window) else {
+                continue;
+            };
+            let game = &mut self.profile.games[index];
+            if refused && !game.refused {
+                game.refused = true;
+                if let Some(path) = window.path.as_deref() {
+                    self.needs_mod.remove(&window_path(path));
+                }
+                self.dirty = true;
+            } else if !refused && !game.learned_maximize {
+                game.learned_maximize = true;
+                self.dirty = true;
+            }
+        }
+    }
+
+    /// Há um ajuste em andamento, que merece ser conferido logo.
+    pub fn preparing(&self) -> bool {
+        self.active.values().any(|snapshot| {
+            !snapshot.confirmed && !snapshot.gave_up && !snapshot.window.minimized()
+        })
+    }
+
+    /// Jogos que recusaram a tela cheia desde a última consulta.
+    pub fn take_refusals(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.refusals)
+    }
+
+    pub fn take_mismatches(&mut self) -> Vec<(String, windows::Mismatch)> {
+        std::mem::take(&mut self.mismatch_notices)
+    }
+
+    /// Emuladores têm resolução interna própria e ficam de fora.
+    fn mismatch(&self, window: &Window) -> Option<windows::Mismatch> {
+        if window.minimized() || crate::emulators::find(&window.key).is_some() {
+            return None;
+        }
+        let snapshot = self.active.get(&window.id());
+        let found = windows::mismatch(window, snapshot.and_then(|snapshot| snapshot.game_size))?;
+        (found.exact || snapshot.is_some()).then_some(found)
+    }
+
+    /// Avisa uma vez por janela e resolução, depois de ela se manter (aberturas mudam rápido).
+    fn report_mismatches(&mut self) {
+        let mut previous = std::mem::take(&mut self.mismatches);
+        for window in &self.windows {
+            let id = window.id();
+            if window.minimized() {
+                if let Some(entry) = previous.remove(&id) {
+                    self.mismatches.insert(id, entry);
+                }
+                continue;
+            }
+            let Some(found) = self.mismatch(window) else {
+                continue;
+            };
+            let (since, mut warned) = previous
+                .remove(&id)
+                .filter(|(before, ..)| *before == found)
+                .map_or((Instant::now(), false), |(_, since, warned)| (since, warned));
+            if !warned && since.elapsed() >= Duration::from_secs(5) {
+                warned = true;
+                if !self.profile.quiet_notifications {
+                    let title = self
+                        .game_index(window)
+                        .map_or(window.title.clone(), |index| {
+                            self.profile.games[index].title.clone()
+                        });
+                    self.mismatch_notices.push((title, found));
+                }
+            }
+            self.mismatches.insert(id, (found, since, warned));
+        }
+    }
+
+    fn report_refusals(&mut self) {
+        let refused: Vec<_> = self
+            .active
+            .iter()
+            .filter(|(id, snapshot)| snapshot.gave_up && !self.warned.contains(*id))
+            .map(|(id, snapshot)| (id.clone(), snapshot.window.clone()))
+            .collect();
+        for (id, window) in refused {
+            self.warned.insert(id);
+            // Com o mod instalado, quem cuida da janela é ele.
+            let handled = window.path.as_deref().is_some_and(|path| {
+                self.compat.get(&window_path(path)) == Some(&true)
+            });
+            if !handled && !self.profile.quiet_notifications {
+                let title = self
+                    .game_index(&window)
+                    .map_or(window.title.clone(), |index| self.profile.games[index].title.clone());
+                self.refusals.push(title);
+            }
+        }
     }
 
     /// Janelas em tela cheia cujo jogo pede o cursor preso.
@@ -393,6 +678,9 @@ impl Engine {
             .as_deref()
             .or_else(|| profile.and_then(|entry| entry.path.as_deref()));
         let category = profile.map_or(0, |entry| entry.category);
+        if category != 2 && crate::emulators::find(&window.key).is_some() {
+            return true;
+        }
         if is_game(&window.key, path, category) {
             return true;
         }
@@ -420,7 +708,8 @@ impl Engine {
         }
         self.profile.games.push(Game {
             key: window.key.clone(),
-            title: window.title.clone(),
+            title: crate::emulators::find(&window.key)
+                .map_or_else(|| window.title.clone(), |emulator| emulator.name.into()),
             path: window.path.clone(),
             ..Game::default()
         });
@@ -446,7 +735,11 @@ impl Engine {
         self.account();
         match windows::find() {
             Ok(mut windows) => {
+                self.suggest(&windows);
                 windows.retain(|window| self.is_game_window(window) && !self.hidden(window));
+                self.remember_emulators(&windows);
+                self.tuck_emulators(&windows);
+                prefer_game_windows(&mut windows);
                 self.windows = windows;
             }
             Err(error) => {
@@ -455,12 +748,17 @@ impl Engine {
             }
         }
         self.refresh_compat();
+        self.keep_native_resolution();
         self.active.retain(|_, snapshot| snapshot.window.exists());
+        self.release_finished_games();
         for snapshot in self.active.values_mut() {
             if let Err(error) = snapshot.maintain() {
                 self.error = Some(format!("Falha ao manter o modo sem bordas: {error}"));
             }
         }
+        self.learn();
+        self.report_refusals();
+        self.report_mismatches();
         self.attempted.retain(|_, window| window.exists());
         let mut previous_layouts = std::mem::take(&mut self.pending_auto);
         for window in self.windows.clone() {
@@ -476,7 +774,20 @@ impl Engine {
                 && !window.minimized()
                 && !self.active.contains_key(&id)
                 && !self.attempted.contains_key(&id)
+                // Sem jogo, a janela principal do emulador fica como está.
+                && !crate::emulators::find(&window.key).is_some_and(|emulator| {
+                    emulator.separate_window
+                        && crate::emulators::playing(emulator, &window.title).is_none()
+                })
             {
+                if window.path.as_deref().is_some_and(|path| self.missing_mod(path)) {
+                    // Nem tenta: só avisa uma vez.
+                    self.attempted.insert(id, window.clone());
+                    if !self.profile.quiet_notifications {
+                        self.refusals.push(window.title.clone());
+                    }
+                    continue;
+                }
                 let Ok(layout) = window.layout() else {
                     continue;
                 };
@@ -489,8 +800,7 @@ impl Engine {
                     self.pending_auto.insert(id, (layout, since));
                     continue;
                 }
-                let preset = (all_games && !personal).then_some(0);
-                match self.toggle_with_preset(&window, preset, false) {
+                match self.toggle_window(&window, false) {
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                         self.pending_auto.insert(id, (layout, now));
                     }
@@ -515,6 +825,88 @@ impl Engine {
         }
     }
 
+    /// Valor de resolução que o jogo usa para o monitor onde ele fica em tela cheia.
+    fn monitor_mode(&self, index: usize) -> Option<u32> {
+        let game = &self.profile.games[index];
+        let format = crate::gameres::format(&game.key)?;
+        let displays = windows::displays();
+        let display = displays.iter().find(|display| display.primary)?;
+        crate::gameres::mode_for(format, display.width, display.height)
+    }
+
+    /// Passa a manter a resolução do jogo igual à do monitor, guardando a anterior.
+    fn use_native_resolution(&mut self, index: usize) -> io::Result<()> {
+        let Some(format) = crate::gameres::format(&self.profile.games[index].key) else {
+            return Ok(());
+        };
+        let files = crate::gameres::files(format);
+        let Some(first) = files.first() else {
+            return Err(io::Error::other(
+                "Abra o jogo uma vez e salve as opções de vídeo antes de ativar.",
+            ));
+        };
+        if self.monitor_mode(index).is_none() {
+            return Err(io::Error::other(
+                "Neste jogo, o ajuste automático só funciona em monitores 1920×1080 ou 1280×720.",
+            ));
+        }
+        let previous = crate::gameres::current(format, first)?;
+        let game = &mut self.profile.games[index];
+        game.previous_mode.get_or_insert(previous);
+        game.native_resolution = true;
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Ao ativar a tela cheia, a resolução vai junto, a não ser que o usuário tenha desligado.
+    fn adopt_native_resolution(&mut self, index: usize) {
+        let game = &self.profile.games[index];
+        if !game.native_resolution && !game.native_declined {
+            // Sem arquivo de vídeo ou monitor sem suporte: a tela cheia funciona do mesmo jeito.
+            let _ = self.use_native_resolution(index);
+        }
+    }
+
+    /// O jogo está aberto numa resolução diferente: a nova só vale depois de reabrir.
+    fn resolution_pending(&self, index: usize) -> bool {
+        let game = &self.profile.games[index];
+        let Some(format) = crate::gameres::format(&game.key) else {
+            return false;
+        };
+        game.native_resolution
+            && self.monitor_mode(index).is_some_and(|mode| {
+                crate::gameres::files(format).first().is_some_and(|file| {
+                    crate::gameres::current(format, file).is_ok_and(|current| current != mode)
+                })
+            })
+    }
+
+    /// Reaplica a resolução nos jogos fechados, que leem o arquivo só ao abrir.
+    fn keep_native_resolution(&mut self) {
+        for index in 0..self.profile.games.len() {
+            let game = &self.profile.games[index];
+            let Some(format) = crate::gameres::format(&game.key) else {
+                continue;
+            };
+            if !game.native_resolution
+                || self
+                    .windows
+                    .iter()
+                    .any(|window| self.game_index(window) == Some(index))
+            {
+                continue;
+            }
+            let Some(mode) = self.monitor_mode(index) else {
+                continue;
+            };
+            for file in crate::gameres::files(format) {
+                if let Err(error) = crate::gameres::set(format, &file, mode) {
+                    self.error = Some(format!("Falha ao ajustar a resolução do jogo: {error}"));
+                }
+            }
+        }
+    }
+
     fn refresh_compat(&mut self) {
         let paths: HashSet<String> = self
             .profile
@@ -525,6 +917,35 @@ impl Engine {
             .filter(|path| !path.is_empty())
             .map(str::to_owned)
             .collect();
+        let refused: HashSet<String> = self
+            .profile
+            .games
+            .iter()
+            .filter(|game| game.refused)
+            .filter_map(|game| game.path.as_deref().map(window_path))
+            .collect();
+        for path in &paths {
+            let normalized = window_path(path);
+            let learned = refused.contains(&normalized);
+            self.needs_mod.entry(normalized).or_insert_with(|| {
+                let executable = std::path::Path::new(path);
+                crate::compat::needed(executable)
+                    || learned && crate::compat::available(executable)
+            });
+        }
+        for path in &paths {
+            let executable = std::path::Path::new(path);
+            self.graphics.entry(window_path(path)).or_insert_with(|| {
+                let emulator = executable
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .is_some_and(|stem| crate::emulators::find(stem).is_some());
+                if emulator {
+                    return (None, None);
+                }
+                (crate::compat::graphics(executable), crate::compat::window_targets(executable))
+            });
+        }
         self.compat = paths
             .into_iter()
             .map(|path| {
@@ -534,16 +955,17 @@ impl Engine {
             .collect();
     }
 
-    fn toggle(&mut self, window: &Window) -> io::Result<()> {
-        self.toggle_with_preset(window, None, true)
+    /// O jogo precisa do mod e ele ainda não foi instalado.
+    fn missing_mod(&self, path: &str) -> bool {
+        let path = window_path(path);
+        self.needs_mod.get(&path) == Some(&true) && self.compat.get(&path) != Some(&true)
     }
 
-    fn toggle_with_preset(
-        &mut self,
-        window: &Window,
-        override_preset: Option<u8>,
-        activate: bool,
-    ) -> io::Result<()> {
+    fn toggle(&mut self, window: &Window) -> io::Result<()> {
+        self.toggle_window(window, true)
+    }
+
+    fn toggle_window(&mut self, window: &Window, activate: bool) -> io::Result<()> {
         self.account();
         let id = window.id();
         self.attempted.insert(id.clone(), window.clone());
@@ -552,15 +974,22 @@ impl Engine {
             self.active.remove(&id);
             return Ok(());
         }
+        if window.path.as_deref().is_some_and(|path| self.missing_mod(path)) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Este jogo precisa do Modo compatibilidade. Abra o Liga Borderless e clique em Resolver.",
+            ));
+        }
         let game = self
             .game_index(window)
             .map(|index| &self.profile.games[index]);
+        // Sempre sem bordas na resolução do monitor onde a janela está. Escolhas de tamanho e
+        // monitor salvas por versões anteriores são ignoradas.
         let layout = windows::Placement {
-            preset: override_preset.unwrap_or_else(|| game.map_or(0, |game| game.preset)),
-            monitor: game.and_then(|game| game.monitor.as_deref()),
-            size: game
-                .filter(|game| game.width > 0 && game.height > 0)
-                .map(|game| (game.width, game.height)),
+            preset: 0,
+            monitor: None,
+            size: None,
+            maximize: game.is_some_and(|game| game.learned_maximize),
         };
         let snapshot = match windows::apply(window, &layout, activate) {
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
@@ -575,6 +1004,9 @@ impl Engine {
             }
             result => result?,
         };
+        if playing_in_emulator(window) {
+            self.emulated.insert(id.clone());
+        }
         self.active.insert(id, snapshot);
         let index = self.ensure_game(window);
         let game = &mut self.profile.games[index];
@@ -585,6 +1017,7 @@ impl Engine {
             .as_millis();
         game.last_session = Some(format!("/Date({timestamp})/"));
         self.dirty = true;
+        self.adopt_native_resolution(index);
         Ok(())
     }
 
@@ -657,6 +1090,66 @@ impl Engine {
                 self.profile.games[index].lock_cursor = value;
                 self.dirty = true;
             }
+            Change::NativeResolution { id, value } => {
+                let (index, window) = self.resolve(&id)?;
+                let Some(format) = crate::gameres::format(&self.profile.games[index].key) else {
+                    return Err(io::Error::other(
+                        "Ainda não é possível ajustar a resolução deste jogo.",
+                    ));
+                };
+                if value {
+                    self.profile.games[index].native_declined = false;
+                    self.use_native_resolution(index)?;
+                    // Com o jogo aberto, a troca fica para quando ele for fechado.
+                    if window.is_none() {
+                        self.keep_native_resolution();
+                    }
+                } else {
+                    if window.is_some() {
+                        return Err(io::Error::other(
+                            "Feche o jogo para voltar à resolução anterior.",
+                        ));
+                    }
+                    if let Some(previous) = self.profile.games[index].previous_mode {
+                        for file in crate::gameres::files(format) {
+                            crate::gameres::set(format, &file, previous)?;
+                        }
+                    }
+                    let game = &mut self.profile.games[index];
+                    game.previous_mode = None;
+                    game.native_resolution = false;
+                    game.native_declined = true;
+                }
+                self.dirty = true;
+            }
+            Change::Suggestion { id, accept } => {
+                let window = self
+                    .suggested
+                    .iter()
+                    .find(|window| window.id() == id)
+                    .cloned()
+                    .ok_or_else(|| io::Error::other("Este programa não está mais aberto."))?;
+                let index = self.ensure_game(&window);
+                let game = &mut self.profile.games[index];
+                // 1: é um jogo. 2: não é, e não sugerir de novo.
+                game.category = if accept { 1 } else { 2 };
+                game.path.clone_from(&window.path);
+                self.dirty = true;
+                self.save()?;
+                self.scan();
+                return Ok(());
+            }
+            Change::Retry { id } => {
+                let (index, _) = self.resolve(&id)?;
+                self.profile.games[index].refused = false;
+                if let Some(path) = self.profile.games[index].path.as_deref() {
+                    self.needs_mod.remove(&window_path(path));
+                }
+                self.dirty = true;
+                self.save()?;
+                self.scan();
+                return Ok(());
+            }
             Change::Hide { id, value } => {
                 let (index, _) = self.resolve(&id)?;
                 self.profile.games[index].hidden = value;
@@ -694,6 +1187,9 @@ impl Engine {
                 let was_dirty = self.dirty;
                 self.profile.games[index].auto_apply = value;
                 self.dirty = true;
+                if value {
+                    self.adopt_native_resolution(index);
+                }
                 if let Err(error) = self.save() {
                     self.profile.games[index].auto_apply = previous;
                     self.dirty = was_dirty;
@@ -702,7 +1198,13 @@ impl Engine {
                 if value {
                     let follows_global = !self.profile.disable_auto_apply
                         && (self.profile.auto_fullscreen_all || self.profile.games[index].favorite);
-                    if let Some(window) = window.filter(|_| !follows_global) {
+                    // Emulador sem jogo: a regra vale já para o próximo, mesmo na mesma janela.
+                    let waiting = |window: &Window| {
+                        crate::emulators::find(&window.key).is_some() && !playing_in_emulator(window)
+                    };
+                    if let Some(window) =
+                        window.filter(|window| !follows_global && !waiting(window))
+                    {
                         self.attempted.insert(window.id(), window);
                     }
                 }
@@ -718,6 +1220,12 @@ impl Engine {
                         io::Error::other("O executável deste jogo não foi identificado. Use Adicionar jogo para localizá-lo.")
                     })?;
                 let executable = std::path::Path::new(&path);
+                // O jogo já aberto não carregou o mod: nada a ajustar até ele reabrir.
+                if let Some(window) = self.windows.iter().find(|window| {
+                    window.path.as_deref().map(window_path) == Some(window_path(&path))
+                }) {
+                    self.attempted.insert(window.id(), window.clone());
+                }
                 if value {
                     crate::compat::install(executable)?;
                 } else {
@@ -725,6 +1233,31 @@ impl Engine {
                 }
                 self.compat
                     .insert(window_path(&path), crate::compat::installed(executable));
+                return Ok(());
+            }
+            Change::WindowMode { id, value } => {
+                let (index, window) = self.resolve(&id)?;
+                let path = window
+                    .and_then(|window| window.path)
+                    .or_else(|| self.profile.games[index].path.clone())
+                    .filter(|path| !path.is_empty())
+                    .ok_or_else(|| {
+                        io::Error::other("O executável deste jogo não foi identificado. Use Adicionar jogo para localizá-lo.")
+                    })?;
+                let executable = std::path::Path::new(&path);
+                // As duas versões de um jogo dividem a pasta: nenhuma pode estar aberta.
+                let running = self.windows.iter().any(|window| {
+                    window
+                        .path
+                        .as_deref()
+                        .is_some_and(|open| std::path::Path::new(open).parent() == executable.parent())
+                });
+                if running {
+                    return Err(io::Error::other("Feche o jogo e tente novamente."));
+                }
+                crate::compat::window_set(executable, value)?;
+                self.graphics.remove(&window_path(&path));
+                self.refresh_compat();
                 return Ok(());
             }
             Change::Setting { name, value } => {
@@ -780,7 +1313,8 @@ impl Engine {
         &mut self,
         paths: Vec<PathBuf>,
         title: Option<&str>,
-        configure_automation: bool,
+        // `None` só registra o jogo, para abrir as opções dele.
+        configure_automation: Option<bool>,
     ) -> io::Result<()> {
         let mut added = false;
         for path in paths {
@@ -804,10 +1338,10 @@ impl Engine {
             };
             let index = self.ensure_game(&window);
             let game = &mut self.profile.games[index];
-            if configure_automation {
-                game.auto_apply = true;
-            } else {
-                game.favorite = true;
+            match configure_automation {
+                Some(true) => game.auto_apply = true,
+                Some(false) => game.favorite = true,
+                None => {}
             }
             game.category = 1;
             game.path = window.path;
@@ -887,7 +1421,24 @@ impl Engine {
         let path = window
             .and_then(|window| window.path.clone())
             .or_else(|| game.and_then(|game| game.path.clone()));
+        let emulator = crate::emulators::find(key);
+        let playing = emulator
+            .zip(window)
+            .and_then(|(emulator, window)| crate::emulators::playing(emulator, &window.title));
+        let title = emulator.map_or(title, |emulator| emulator.name);
+        let (graphics, window_mode) = path
+            .as_deref()
+            .and_then(|path| self.graphics.get(&window_path(path)))
+            .map(|(graphics, targets)| {
+                (*graphics, targets.as_deref().map(crate::compat::window_installed))
+            })
+            .unwrap_or_default();
         Card {
+            graphics,
+            window_mode,
+            emulator: emulator.map(|emulator| emulator.name),
+            playing,
+            needs_compat: path.as_deref().is_some_and(|path| self.missing_mod(path)),
             compat: path
                 .as_deref()
                 .is_some_and(|path| self.compat.get(&window_path(path)) == Some(&true)),
@@ -902,6 +1453,7 @@ impl Engine {
             open: window.is_some(),
             managed: snapshot.is_some(),
             applied: snapshot.is_some_and(|snapshot| snapshot.confirmed),
+            stuck: snapshot.is_some_and(|snapshot| snapshot.gave_up),
             favorite: game.is_some_and(|game| game.favorite),
             auto_apply: game.is_some_and(|game| game.auto_apply),
             preset: game.map_or(0, |game| game.preset),
@@ -912,6 +1464,11 @@ impl Engine {
             width: game.map_or(0, |game| game.width),
             height: game.map_or(0, |game| game.height),
             lock_cursor: game.is_some_and(|game| game.lock_cursor),
+            native_resolution: crate::gameres::format(key)
+                .map(|_| game.is_some_and(|game| game.native_resolution)),
+            resolution_pending: window.is_some()
+                && profile_index.is_some_and(|index| self.resolution_pending(index)),
+            mismatch: window.and_then(|window| self.mismatch(window)),
         }
     }
 
@@ -924,6 +1481,7 @@ impl Engine {
         }
         self.windows
             .iter()
+            .chain(&self.suggested)
             .find(|window| window.id() == id && window.exists())?
             .path
             .as_deref()
@@ -948,8 +1506,18 @@ impl Engine {
             .iter()
             .enumerate()
             .filter(|(_, game)| {
+                // Desinstalado (o executável sumiu) sai da lista. O perfil guarda as opções,
+                // que voltam se o jogo for reinstalado.
                 !game.hidden
+                    && game
+                        .path
+                        .as_deref()
+                        .is_none_or(|path| std::path::Path::new(path).is_file())
                     && (game.auto_apply
+                        // Fechado, o jogo ainda precisa das opções no menu (resolução,
+                        // compatibilidade, monitor), então os já usados continuam aqui.
+                        || crate::gameres::format(&game.key).is_some()
+                        || game.activations > 0 && game.path.is_some()
                         || (game.favorite || game.category == 1)
                             && is_game(&game.key, game.path.as_deref(), game.category))
             })
@@ -959,7 +1527,9 @@ impl Engine {
                     .iter()
                     .find(|window| self.game_index(window) == Some(index));
                 let mut card = self.card(format!("g:{index}"), window, Some(game));
-                card.title.clone_from(&game.title);
+                if card.emulator.is_none() {
+                    card.title.clone_from(&game.title);
+                }
                 card
             })
             .collect();
@@ -969,6 +1539,14 @@ impl Engine {
         Dashboard {
             live,
             library,
+            suggestions: self
+                .suggested
+                .iter()
+                .map(|window| Suggestion {
+                    id: window.id(),
+                    title: window.title.clone(),
+                })
+                .collect(),
             active: self
                 .active
                 .values()
@@ -1017,6 +1595,21 @@ impl Engine {
             error: self.error.clone(),
         }
     }
+}
+
+fn playing_in_emulator(window: &Window) -> bool {
+    crate::emulators::find(&window.key)
+        .is_some_and(|emulator| crate::emulators::playing(emulator, &window.title).is_some())
+}
+
+/// Um emulador pode ter a janela principal e a do jogo; só a do jogo interessa.
+fn prefer_game_windows(windows: &mut Vec<Window>) {
+    let with_game: HashSet<u32> = windows
+        .iter()
+        .filter(|window| playing_in_emulator(window))
+        .map(|window| window.pid)
+        .collect();
+    windows.retain(|window| !with_game.contains(&window.pid) || playing_in_emulator(window));
 }
 
 fn window_path(path: &str) -> String {
@@ -1119,6 +1712,13 @@ const GAME_DIRECTORIES: &[&str] = &[
 mod tests {
     use super::*;
 
+    /// A varredura vê as janelas reais do computador; emuladores abertos não contam.
+    fn games(engine: &Engine) -> Vec<Card> {
+        let mut library = engine.dashboard().library;
+        library.retain(|card| card.emulator.is_none());
+        library
+    }
+
     fn engine_in(folder: &std::path::Path) -> Engine {
         Engine::open(folder.join("perfil.json")).expect("open")
     }
@@ -1168,6 +1768,171 @@ mod tests {
     }
 
     #[test]
+    fn closed_game_with_resolution_support_keeps_its_options() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut engine = engine_in(folder.path());
+        engine.profile.games.push(Game {
+            key: "METAL GEAR RISING REVENGEANCE".into(),
+            title: "METAL GEAR RISING: REVENGEANCE".into(),
+            ..Game::default()
+        });
+        let dashboard = engine.dashboard();
+        assert_eq!(dashboard.library.len(), 1);
+        assert_eq!(dashboard.library[0].native_resolution, Some(false));
+    }
+
+    #[test]
+    fn closed_games_keep_their_options_without_favorite_or_automation() {
+        let folder = tempfile::tempdir().unwrap();
+        let executable = folder.path().join("Dishonored.exe");
+        fs::write(&executable, b"").unwrap();
+        let mut engine = engine_in(folder.path());
+        engine.profile.games.push(Game {
+            key: "Dishonored".into(),
+            path: Some(executable.to_string_lossy().into_owned()),
+            activations: 1,
+            ..Game::default()
+        });
+        assert_eq!(games(&engine).len(), 1);
+
+        let other = folder.path().join("novo.exe");
+        fs::write(&other, b"").unwrap();
+        engine.add_executables(vec![other], None, None).unwrap();
+        let game = engine.profile.games.last().unwrap();
+        assert!(!game.favorite && !game.auto_apply);
+        assert_eq!(games(&engine).len(), 2);
+    }
+
+    #[test]
+    fn emulator_window_is_given_back_when_the_game_ends() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        let (class, title) = (wide("STATIC"), wide("LigaGame emulator"));
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0, class.as_ptr(), title.as_ptr(), WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                30, 30, 500, 400,
+                std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null(),
+            )
+        };
+        let mut pid = 0;
+        let thread = unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        let window = Window {
+            handle: hwnd as usize,
+            pid,
+            thread,
+            title: "Crash Twinsanity".into(),
+            key: "pcsx2-qt".into(),
+            path: None,
+        };
+        let folder = tempfile::tempdir().unwrap();
+        let mut engine = engine_in(folder.path());
+        engine.windows = vec![window.clone()];
+        engine.toggle(&window).unwrap();
+        engine.release_finished_games();
+        assert_eq!(engine.active.len(), 1, "com o jogo aberto, nada muda");
+
+        engine.windows[0].title = "PCSX2 v2.8.2".into();
+        engine.release_finished_games();
+        let caption = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32 & WS_CAPTION;
+        unsafe { DestroyWindow(hwnd) };
+        assert!(engine.active.is_empty() && engine.attempted.is_empty());
+        assert_eq!(caption, WS_CAPTION);
+    }
+
+    #[test]
+    fn emulator_main_window_is_minimized_while_a_game_runs() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        let (class, title) = (wide("STATIC"), wide("LigaGame emulator main"));
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0, class.as_ptr(), title.as_ptr(), WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                30, 30, 500, 400,
+                std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null(),
+            )
+        };
+        let pump = || {
+            std::thread::sleep(Duration::from_millis(100));
+            unsafe {
+                let mut message: MSG = std::mem::zeroed();
+                while PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    DispatchMessageW(&message);
+                }
+            }
+        };
+        let mut pid = 0;
+        let thread = unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        let main = Window {
+            handle: hwnd as usize,
+            pid,
+            thread,
+            title: "PCSX2 v2.8.2".into(),
+            key: "pcsx2-qt".into(),
+            path: None,
+        };
+        let game = Window { handle: 0, title: "Crash Twinsanity".into(), ..main.clone() };
+        let folder = tempfile::tempdir().unwrap();
+        let mut engine = engine_in(folder.path());
+
+        engine.tuck_emulators(&[main.clone(), game.clone()]);
+        pump();
+        assert!(main.minimized());
+        // A pessoa restaurou: o app não briga com ela.
+        unsafe { ShowWindow(hwnd, SW_RESTORE) };
+        engine.tuck_emulators(&[main.clone(), game.clone()]);
+        pump();
+        assert!(!main.minimized());
+
+        unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
+        engine.tuck_emulators(std::slice::from_ref(&main));
+        pump();
+        let back = !main.minimized();
+        unsafe { DestroyWindow(hwnd) };
+        assert!(back);
+    }
+
+    #[test]
+    fn an_emulator_seen_open_stays_in_the_library() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut engine = engine_in(folder.path());
+        let window = Window {
+            handle: 0,
+            pid: 0,
+            thread: 0,
+            title: "PCSX2 v2.8.2".into(),
+            key: "pcsx2-qt".into(),
+            path: Some(folder.path().join("pcsx2-qt.exe").to_string_lossy().into_owned()),
+        };
+        fs::write(folder.path().join("pcsx2-qt.exe"), b"").unwrap();
+        engine.remember_emulators(std::slice::from_ref(&window));
+        engine.remember_emulators(std::slice::from_ref(&window));
+        let dashboard = engine.dashboard();
+        assert_eq!(dashboard.library.len(), 1);
+        let card = &dashboard.library[0];
+        assert_eq!((card.title.as_str(), card.open, card.auto_apply), ("PCSX2", false, false));
+        assert_eq!(engine.executable_path("g:0"), window.path.as_deref());
+    }
+
+    #[test]
+    fn uninstalled_games_leave_the_library_until_they_come_back() {
+        let folder = tempfile::tempdir().unwrap();
+        let executable = folder.path().join("jogo.exe");
+        let mut engine = engine_in(folder.path());
+        engine.profile.games.push(Game {
+            key: "jogo".into(),
+            path: Some(executable.to_string_lossy().into_owned()),
+            auto_apply: true,
+            favorite: true,
+            ..Game::default()
+        });
+        assert!(games(&engine).is_empty());
+        fs::write(&executable, b"").unwrap();
+        assert_eq!(games(&engine).len(), 1);
+        assert_eq!(engine.profile.games.len(), 1);
+    }
+
+    #[test]
     fn hidden_games_leave_the_library() {
         let folder = tempfile::tempdir().unwrap();
         let mut engine = engine_in(folder.path());
@@ -1178,12 +1943,12 @@ mod tests {
             category: 1,
             ..Game::default()
         });
-        assert_eq!(engine.dashboard().library.len(), 1);
+        assert_eq!(games(&engine).len(), 1);
         engine
             .change(Change::Hide { id: "g:0".into(), value: true })
             .unwrap();
         let dashboard = engine.dashboard();
-        assert!(dashboard.library.is_empty());
+        assert!(games(&engine).is_empty());
         assert_eq!(dashboard.hidden.len(), 1);
     }
 }

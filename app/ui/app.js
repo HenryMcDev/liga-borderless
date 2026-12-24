@@ -6,16 +6,11 @@ const { listen } = window.__TAURI__.event;
 const { t, language, setLanguage, translateTree } = window.i18n;
 const locale = language() === "en" ? "en-US" : "pt-BR";
 const DEFAULT_SHORTCUT = "Ctrl+Alt+B";
-const pages = {
-  home: ["Meus jogos", "Um clique em Ativar tela cheia deixa o jogo sem bordas agora e em todas as próximas aberturas."],
-  stats: ["Estatísticas", "Quanto tempo cada jogo passou em tela cheia sem bordas."],
-  settings: ["Configurações", "Ajuste a inicialização, o atalho, o idioma e o seu perfil."],
-};
 const cardElements = new Map();
 const iconCache = new Map();
 const coverCache = new Map();
 const animations = new WeakMap();
-let page = "home";
+let panel = null;
 let installed = [];
 let catalogueStatus = "idle";
 let catalogueError = "";
@@ -99,8 +94,10 @@ function notify(message, error = false) {
   const output = byId("message");
   clearTimeout(announcement);
   text(output, error ? t(message) : message);
+  // Com o menu do jogo aberto, o erro aparece também dentro dele.
+  if (error && byId("card-dialog").open) text(byId("dialog-message"), t(message));
   output.classList.toggle("error", error);
-  if (message && !error) announcement = setTimeout(() => text(output, ""), 3500);
+  if (message) announcement = setTimeout(() => text(output, ""), error ? 8000 : 3500);
 }
 
 function currentCard(id) {
@@ -198,12 +195,70 @@ const changeStep = (action) => ["change", { action }];
 
 // Um clique faz tudo: liga a tela cheia agora (se o jogo estiver aberto) e
 // memoriza a escolha para as próximas aberturas. O mesmo botão desfaz ambos.
+// Só fica sem bordas com o mod: já se sabia (needsCompat) ou o jogo desfez tudo (stuck).
+// A Compatibilidade só libera depois de a pessoa confirmar que joga offline.
+function updateAsk() {
+  const mod = byId("ask-compat").checked || byId("ask-window").checked;
+  byId("ask-risk").hidden = !mod;
+  byId("ask-activate").disabled = mod && !byId("ask-offline").checked;
+}
+
+// Modo janela e tela cheia automática andam juntos: o mod abre o jogo sem bordas e a
+// automação deixa o app cuidar do que depende dele, como prender o mouse.
+function windowModeSteps(item, autoId, value) {
+  return [
+    changeStep({ type: "windowMode", id: item.id, value }),
+    value
+      ? !autoId && changeStep({ type: "gameAutomation", id: item.id, value: true })
+      : autoId && changeStep({ type: "gameAutomation", id: autoId, value: false }),
+  ];
+}
+
+function needsHelp(item) {
+  return Boolean(item && !item.compat && (item.needsCompat || item.stuck));
+}
+
+const modeKey = (item) => `ligagame.mode.${normalizePath(item.path) ?? item.key}`;
+const chosenMode = (item) => localStorage.getItem(modeKey(item));
+
 async function oneClick(entry) {
-  const { row } = entry;
+  let { row } = entry;
+  // Registra o jogo instalado antes, para saber se ele precisa do mod.
+  if (!row.item && row.game) {
+    await request("add_installed_game", { id: row.game.id, optionsOnly: true });
+    row = cardElements.get(row.id)?.row ?? row;
+    if (!row.item) return;
+  }
   const item = row.item && (currentCard(row.item.id) ?? row.item);
+  if (needsHelp(item)) {
+    void openOptions(row);
+    return;
+  }
+  // Com o mod ligado, o mesmo botão o desliga.
+  if (item?.windowMode === true) {
+    entry.node.setAttribute("aria-busy", "true");
+    try {
+      await sequence(windowModeSteps(item, row.autoId, false), t("Modo janela desligado. O jogo volta a abrir como antes."));
+    } finally {
+      entry.node.removeAttribute("aria-busy");
+    }
+    return;
+  }
+  // Na primeira ativação, pergunta o modo quando o mod pode ser instalado no jogo.
+  const deactivating = item?.open ? item.managed : Boolean(item && row.autoId);
+  if (item && !deactivating && !item.compat && (item.windowMode === false
+      ? chosenMode(item) !== "standard"
+      : !chosenMode(item) && await invoke("compat_available", { id: item.id }).catch(() => false))) {
+    await openOptions(row, true);
+    return;
+  }
   entry.node.setAttribute("aria-busy", "true");
   try {
-    if (item?.open && item.managed) {
+    if (item?.emulator && !item.playing && !item.managed) {
+      // Sem jogo, só liga ou desliga a regra: o menu do emulador continua em janela.
+      await change({ type: "gameAutomation", id: row.autoId ?? item.id, value: !row.autoId },
+        row.autoId ? t("Tela cheia automática desligada.") : t("Os jogos do {0} vão abrir em tela cheia.", row.title));
+    } else if (item?.open && item.managed) {
       await sequence([
         changeStep({ type: "toggle", id: item.id }),
         row.autoId && changeStep({ type: "gameAutomation", id: row.autoId, value: false }),
@@ -220,6 +275,11 @@ async function oneClick(entry) {
       await request("add_installed_game", { id: row.game.id, configureAutomation: true },
         t("{0} vai abrir em tela cheia.", row.title));
     }
+    // O jogo lê a resolução só ao abrir.
+    const updated = item && currentCard(item.id);
+    if (item?.open && !item.managed && updated?.resolutionPending) {
+      notify(t("Feche o jogo e abra de novo para ele usar a resolução do monitor."));
+    }
   } finally {
     entry.node.removeAttribute("aria-busy");
   }
@@ -228,74 +288,128 @@ async function oneClick(entry) {
 async function launch(entry) {
   const { item, game, title } = entry.row;
   entry.play.disabled = true;
+  entry.launching = true;
   try {
     await invoke("launch_game", { gameId: game?.id ?? null, itemId: item?.id ?? null });
     notify(t("Abrindo {0}…", title));
   } catch (error) {
     notify(String(error), true);
   } finally {
-    setTimeout(() => { entry.play.disabled = false; }, 3000);
+    setTimeout(() => {
+      entry.launching = false;
+      entry.play.disabled = Boolean(entry.row.item?.open);
+    }, 3000);
   }
 }
 
-function openOptions(row) {
+async function openOptions(row, choosing = false, windowChosen = false) {
+  // Jogo instalado que nunca foi usado: registra no perfil para ter o que configurar.
+  if (!row.item && row.game) {
+    await request("add_installed_game", { id: row.game.id, optionsOnly: true });
+    row = cardElements.get(row.id)?.row ?? row;
+  }
   const { item, title } = row;
   dialogEntry = row;
   text(byId("dialog-title"), title);
-  byId("game-fields").hidden = !item;
+  renderHero(row);
+  const stuck = Boolean(item && (choosing || needsHelp(dialogItem())));
+  byId("card-dialog").classList.toggle("asking", stuck);
+  if (stuck) {
+    text(byId("dialog-title"), choosing ? t("Ativar tela cheia") : t("Este jogo requer o modo Compatibilidade"));
+    text(byId("ask-game"), title);
+    byId("ask-options").hidden = !choosing;
+    // Jogos que aceitam o Modo janela recebem essa escolha no lugar da Compatibilidade.
+    const windowChoice = choosing && dialogItem().windowMode === false;
+    byId("ask-window-option").hidden = !windowChoice;
+    byId("ask-compat-option").hidden = windowChoice;
+    byId(windowChosen ? "ask-window" : choosing ? "ask-standard" : "ask-compat").checked = true;
+    byId("ask-offline").checked = false;
+    byId("ask-form").hidden = false;
+    byId("ask-done").hidden = true;
+    byId("card-dialog").querySelector(".ask-help").open = false;
+    updateAsk();
+  }
+  text(byId("stuck-result"), "");
+  byId("stuck").hidden = !stuck;
+  byId("game-fields").hidden = !item || stuck;
   byId("choose-cover").hidden = !item;
   if (item) {
     const current = dialogItem();
-    selectPreset(current.preset);
-    showResolution(current, current.preset === 3);
-    renderMonitors(current);
     byId("cursor-lock").checked = current.lockCursor;
   }
-  text(byId("dialog-stats"), item && item.activations
-    ? [t("{0} ativações", item.activations), formatDuration(item.seconds), formatSession(item)].filter(Boolean).join(" · ") : "");
+  renderNative();
   renderCompat();
-  byId("card-dialog").showModal();
+  renderExtras();
+  if (stuck) byId("compat").hidden = byId("window-choice").hidden = true;
+  const popover = byId("card-dialog");
+  // Reabrir do zero para a animação de surgimento tocar de novo.
+  if (popover.open) popover.close();
+  popover.show();
+  placeOptions();
+  // Enter confirma a opção já marcada.
+  if (stuck) byId(choosing ? (windowChosen ? "ask-window" : "ask-standard") : "ask-offline").focus();
+  else popover.focus();
 }
 
-function showResolution(item, visible) {
-  byId("resolution").hidden = !visible;
-  if (!visible) return;
-  const primary = dashboard.displays.find((display) => display.primary) ?? dashboard.displays[0];
-  byId("res-width").value = item.width || primary?.width || 1920;
-  byId("res-height").value = item.height || primary?.height || 1080;
+// Junto ao botão de ajustes, sem sair da janela.
+function placeOptions() {
+  const popover = byId("card-dialog");
+  if (!popover.open || !dialogEntry) return;
+  const anchor = cardElements.get(dialogEntry.id)?.options;
+  const width = popover.offsetWidth;
+  const height = popover.offsetHeight;
+  const box = anchor?.getBoundingClientRect()
+    ?? { left: innerWidth / 2, right: (innerWidth + width) / 2, top: 60, bottom: 60, width: 0 };
+  const left = Math.max(8, Math.min(box.right - width, innerWidth - width - 8));
+  const up = box.bottom + 6 + height > innerHeight - 8;
+  const top = Math.max(8, Math.min(up ? box.top - height - 6 : box.bottom + 6, innerHeight - height - 8));
+  popover.style.left = `${left}px`;
+  popover.style.top = `${top}px`;
+  popover.style.transformOrigin = `${box.left + box.width / 2 - left}px ${up ? "bottom" : "top"}`;
 }
+new ResizeObserver(placeOptions).observe(byId("card-dialog"));
+addEventListener("resize", placeOptions);
 
-function renderMonitors(item) {
-  const select = byId("monitor");
-  const options = [["", t("Onde a janela estiver")]];
-  for (const display of dashboard.displays) {
-    options.push([display.name, [
-      t("Monitor {0}", display.number),
-      display.primary ? t("principal") : "",
-      `${display.width}×${display.height}`,
-    ].filter(Boolean).join(" · ")]);
-  }
-  if (item.monitor && !dashboard.displays.some((display) => display.name === item.monitor)) {
-    options.push([item.monitor, t("{0} (desconectado)", item.monitor)]);
-  }
-  select.replaceChildren(...options.map(([value, label]) => new Option(label, value)));
-  select.value = item.monitor ?? "";
+function renderNative() {
+  const value = dialogItem()?.nativeResolution;
+  byId("native-row").hidden = value === null || value === undefined;
+  byId("native-resolution").checked = value === true;
 }
 
 function renderCompat() {
   const item = dialogItem();
   const section = byId("compat");
-  section.hidden = !item?.path;
+  section.hidden = !item?.path || (item.windowMode === true && !item.compat);
   if (section.hidden) return;
-  const installed = item.compat;
-  text(byId("compat-state"), installed ? t("Instalado") : "");
-  text(byId("compat-text"), installed
-    ? t("O mod está na pasta do jogo e mantém a janela sem bordas por dentro dele. Remova se o jogo apresentar problemas.")
-    : t("Para jogos que desfazem o modo sem bordas, como os feitos em Unreal Engine 3. Instala um mod na pasta do jogo, que passa a abrir sempre em tela cheia sem bordas. Jogos online e com anti-cheat são bloqueados."));
-  byId("compat-confirm-row").hidden = installed;
-  byId("compat-confirm").checked = false;
-  text(byId("compat-action"), installed ? t("Remover mod") : t("Instalar mod"));
-  byId("compat-action").disabled = !installed;
+  byId("compat-switch").checked = item.compat;
+  byId("compat-switch").disabled = false;
+  byId("compat-action").disabled = false;
+  byId("compat-action").hidden = item.compat;
+  byId("compat-note").hidden = !item.compat;
+  text(byId("compat-text"), item.compat
+    ? t("Mod instalado na pasta do jogo. Desligue a chave para remover.")
+    : t("Instala um mod na pasta do jogo para mantê-lo sem bordas. Nunca use em jogos online: a conta pode ser banida."));
+}
+
+// A chave do bloco já liga e desliga o Modo janela; aqui só aparece o convite para quem
+// ainda não usa o mod.
+function renderExtras() {
+  const item = dialogItem();
+  byId("window-choice").hidden = !item?.path || item.windowMode !== false || Boolean(item.compat);
+  byId("sheet-mod").hidden = !item?.windowMode;
+}
+
+function renderHero(row) {
+  const cover = cardElements.get(row.id)?.node.querySelector(".game-cover");
+  const source = cover && !cover.hidden ? cover.getAttribute("src") : null;
+  const image = byId("sheet-cover");
+  image.hidden = !source;
+  if (source) image.src = source;
+  else image.removeAttribute("src");
+  text(byId("sheet-monogram"), Array.from(row.title).slice(0, 2).join("").toUpperCase());
+  text(byId("sheet-tag"), row.tag ?? "");
+  byId("sheet-tag").hidden = !row.tag;
+  text(byId("dialog-message"), "");
 }
 
 function loadIcon(id) {
@@ -361,17 +475,33 @@ function updateCover(entry, item, game, row) {
 function createCard() {
   const node = byId("card-template").content.firstElementChild.cloneNode(true);
   const entry = {
-    node, button: node.querySelector(".toggle"), options: node.querySelector(".options"),
+    node, button: node.querySelector(".toggle"), options: node.querySelector(".options"), live: node.querySelector(".live-badge"),
     favorite: node.querySelector(".favorite-star"), play: node.querySelector(".play-button"),
     title: node.querySelector("h2"), state: node.querySelector(".state-text"),
-    process: node.querySelector(".process"), monogram: node.querySelector(".monogram"),
+    process: node.querySelector(".process"), tag: node.querySelector(".api-tag"), monogram: node.querySelector(".monogram"),
     image: document.createElement("img"),
   };
   entry.image.alt = "";
   entry.image.hidden = true;
   entry.image.className = "app-icon";
   entry.monogram.after(entry.image);
-  entry.button.addEventListener("click", () => void oneClick(entry));
+  // A chave só muda de verdade quando o app confirma: o desenho seguinte a corrige.
+  entry.button.addEventListener("change", async () => {
+    try {
+      // Ligada pela regra geral: a chave do jogo não manda nela, então explica quem manda.
+      if (entry.node.hasAttribute("data-rule")) {
+        notify(t(dashboard.autoFullscreenAll
+          ? "Ligado pelo Automático. Para desligar, mude o Automático no topo."
+          : "Ligado porque é favorito. Para desligar, tire a estrela ou mude o Automático no topo."));
+      } else await oneClick(entry);
+    } finally {
+      entry.signature = null;
+      render();
+    }
+  });
+  // A animação de entrada é só para blocos novos: mudar de grupo não pode piscar.
+  node.classList.add("new");
+  node.addEventListener("animationend", () => node.classList.remove("new"), { once: true });
   entry.play.addEventListener("click", () => void launch(entry));
   entry.favorite.addEventListener("click", () => {
     const { item, game, title, favoriteId } = entry.row;
@@ -382,56 +512,89 @@ function createCard() {
       void request("add_installed_game", { id: game.id }, t("{0} foi adicionado aos favoritos.", title));
     }
   });
-  entry.options.addEventListener("click", () => openOptions(entry.row));
+  entry.options.addEventListener("click", () => {
+    const popover = byId("card-dialog");
+    if (popover.open && dialogEntry?.id === entry.row.id) popover.close();
+    else void openOptions(entry.row);
+  });
   return entry;
 }
 
 function updateCard(entry, row) {
   entry.row = row;
   const { item, game, title } = row;
+  text(entry.tag, row.tag ?? "");
+  entry.tag.hidden = !row.tag;
   const personal = Boolean(row.autoId);
   const global = !dashboard.disableAutoApply && (dashboard.autoFullscreenAll || row.favorite);
   const launchable = !item?.open && Boolean(game || item?.path);
-  const signature = JSON.stringify([title, item?.id, item?.applied, item?.managed, item?.open, row.favorite, game?.source, personal, global, launchable]);
+  const stuck = needsHelp(item) && Boolean(item.stuck || item.open || row.autoId);
+  const reopen = Boolean(item?.resolutionPending);
+  // No emulador, a segunda linha é só o nome do jogo aberto.
+  const playing = item?.emulator ? item.playing ?? "" : null;
+  const mismatch = item?.mismatch ?? null;
+  const signature = JSON.stringify([mismatch, item?.windowMode, playing, reopen, stuck, title, item?.id, item?.applied, item?.managed, item?.open, row.favorite, game?.source, personal, global, launchable]);
   if (entry.signature !== signature) {
     entry.signature = signature;
     // applied: tela cheia confirmada · pending: aplicando · open: aberto em janela
     // armed: vai abrir em tela cheia · idle: fechado, sem automação
-    const state = item?.applied ? "applied" : item?.managed ? "pending" : item?.open ? "open"
-      : personal || global ? "armed" : "idle";
-    entry.node.dataset.state = state;
-    text(entry.monogram, Array.from(title).slice(0, 2).join("").toUpperCase());
-    text(entry.title, title);
-    entry.title.title = title;
-    text(entry.state, t({
-      applied: "Tela cheia ativa",
-      pending: "Aplicando…",
-      open: "Aberto em janela",
-      armed: personal ? "Tela cheia ao abrir" : "Regra geral ao abrir",
-      idle: game ? "Instalado" : "Fechado",
-    }[state]));
-    text(entry.process, game?.source ?? "");
-    text(entry.favorite, row.favorite ? "★" : "☆");
-    entry.favorite.setAttribute("aria-pressed", String(row.favorite));
-    entry.favorite.setAttribute("aria-label", t("Favorito · {0}", title));
-    entry.favorite.title = row.favorite ? t("Remover dos favoritos") : t("Adicionar aos favoritos");
-    entry.play.hidden = !launchable;
-    entry.play.setAttribute("aria-label", t("Jogar · {0}", title));
-    const onlyGlobal = state === "armed" && !personal;
-    text(entry.button, t({
-      applied: "Sair da tela cheia",
-      pending: "Sair da tela cheia",
-      open: "Ativar tela cheia",
-      armed: onlyGlobal ? "Automático pela regra geral" : "Desativar",
-      idle: "Ativar tela cheia",
-    }[state]));
-    entry.button.disabled = onlyGlobal;
-    entry.button.title = state === "open" ? t("Coloca em tela cheia agora e nas próximas aberturas")
-      : state === "idle" ? t("Este jogo vai abrir sempre em tela cheia") : "";
-    entry.button.setAttribute("aria-label", `${entry.button.textContent} · ${title}`);
-    entry.options.setAttribute("aria-label", t("Opções de {0}", title));
-    entry.options.title = t("Opções");
+    // Emulador aberto sem jogo conta como fechado: o botão só liga ou desliga a regra.
+      const waiting = Boolean(item?.emulator && !item.playing);
+      const modded = item?.windowMode === true;
+      const state = stuck ? "stuck" : item?.applied ? "applied" : item?.managed ? "pending"
+        : modded ? "armed"
+        : item?.open && !waiting ? "open"
+        : personal || global ? "armed" : "idle";
+      const onlyGlobal = state === "armed" && !personal && !modded;
+      entry.node.dataset.state = state;
+      entry.node.toggleAttribute("data-rule", onlyGlobal);
+      entry.node.toggleAttribute("data-mod", modded);
+      entry.node.toggleAttribute("data-emulator", Boolean(item?.emulator));
+      entry.live.hidden = !item?.open;
+      text(entry.monogram, Array.from(title).slice(0, 2).join("").toUpperCase());
+      text(entry.title, title);
+      entry.title.title = title;
+      const label = t({
+        stuck: "Falta um passo",
+        applied: "Sem bordas",
+        pending: "Aplicando…",
+        open: "Em janela",
+        armed: onlyGlobal ? "Regra geral" : item?.emulator && !modded ? "Automático" : "Sem bordas",
+        idle: waiting && item.open ? "Sem jogo" : "Desligado",
+      }[state]);
+      text(entry.state, reopen && state === "applied" ? t("Reabra o jogo") : label);
+      entry.state.title = reopen && state === "applied" ? t("Reabra o jogo para ficar nítido")
+        : [game?.source, state === "armed" ? t("Vai abrir sem bordas") : ""].filter(Boolean).join(" · ");
+      // No emulador, a linha extra é o nome do jogo aberto.
+      const size = mismatch && `${mismatch.width}×${mismatch.height}`;
+      const monitor = mismatch && `${mismatch.monitorWidth}×${mismatch.monitorHeight}`;
+      text(entry.process, mismatch
+        ? t(mismatch.exact ? "⚠ Jogo em {0}" : "⚠ Confira: {0}", size) : playing ?? "");
+      entry.process.classList.toggle("warning", Boolean(mismatch));
+      entry.process.title = mismatch ? t("Mude para {0} nas opções de vídeo do jogo.", monitor) : "";
+      entry.process.hidden = !playing && !mismatch;
+      text(entry.favorite, row.favorite ? "★" : "☆");
+      entry.favorite.setAttribute("aria-pressed", String(row.favorite));
+      entry.favorite.setAttribute("aria-label", t("Favorito · {0}", title));
+      entry.favorite.title = row.favorite ? t("Remover dos favoritos") : t("Adicionar aos favoritos");
+      // Aberto, o botão fica no lugar sem clique, para os blocos manterem o mesmo desenho.
+      const showPlay = launchable || Boolean(item?.open) || Boolean(item?.emulator && item.path);
+      entry.play.hidden = !showPlay;
+      entry.play.disabled = Boolean(item?.open || entry.launching);
+      // Emulador não se "joga": o botão abre o programa.
+      const playLabel = item?.open ? t(item.emulator ? "Executando" : "Aberto")
+        : item?.emulator ? t("Abrir") : t("Jogar");
+      text(entry.play.lastChild, playLabel);
+      entry.play.setAttribute("aria-label", `${playLabel} · ${title}`);
+      entry.button.checked = ["applied", "pending", "armed"].includes(state);
+      entry.button.title = state === "open" ? t("Coloca em tela cheia agora e nas próximas aberturas")
+        : state === "idle" ? (item?.emulator ? t("Os jogos do {0} vão abrir em tela cheia.", title)
+          : t("Este jogo vai abrir sempre em tela cheia")) : "";
+      entry.button.setAttribute("aria-label", `${t("Sem bordas")} · ${title}`);
+      entry.options.setAttribute("aria-label", t("Opções de {0}", title));
+      entry.options.title = t("Opções");
   }
+  if (item?.emulator) entry.play.title = item.open ? t("O emulador já está aberto") : "";
   if (entry.iconId !== item?.id) {
     const id = item?.id;
     entry.iconId = id;
@@ -462,6 +625,24 @@ async function scanInstalled(refresh = false) {
   render();
 }
 
+// Selo do card: a versão do DirectX. Se dois jogos de mesmo nome continuarem iguais, o nome
+// do executável é o que os separa.
+function tagVersions(rows) {
+  const same = new Map();
+  for (const row of rows) {
+    row.tag = row.item?.emulator ? t("Emulador") : row.item?.graphics ?? null;
+    const name = `${row.title.toLocaleLowerCase(locale)}|${row.tag}`;
+    same.set(name, [...(same.get(name) ?? []), row]);
+  }
+  for (const group of same.values()) {
+    if (group.length < 2) continue;
+    for (const row of group) {
+      const file = row.item?.path?.split(/[\\/]/).pop()?.replace(/\.exe$/i, "");
+      if (file) row.tag = [row.tag, file].filter(Boolean).join(" · ");
+    }
+  }
+}
+
 function gameRows() {
   const hiddenInstalled = new Set(dashboard.hiddenInstalled);
   const rows = new Map(installed
@@ -485,13 +666,16 @@ function gameRows() {
     row.favorite ||= item.favorite;
     if (item.favorite) row.favoriteId ??= item.id;
     if (item.autoApply) row.autoId ??= item.id;
+    if (item.emulator) row.title = item.emulator;
     const timestamp = sessionTime(item);
     if (timestamp !== null) row.lastActivation = Math.max(row.lastActivation ?? timestamp, timestamp);
     row.customCover ??= item.customCover;
     rows.set(identity, row);
   }
+  tagVersions([...rows.values()]);
   return [...rows.values()].sort((a, b) => {
-    const byName = a.title.localeCompare(b.title, locale, { numeric: true });
+    const byName = a.title.localeCompare(b.title, locale, { numeric: true })
+      || (a.tag ?? "").localeCompare(b.tag ?? "", locale, { numeric: true });
     if (sortOrder === "az") return byName;
     if (sortOrder === "za") return -byName;
     if (sortOrder === "recent" || sortOrder === "oldest") {
@@ -505,7 +689,60 @@ function gameRows() {
   });
 }
 
+// Lista só é refeita quando muda, para não piscar nem tirar o foco a cada atualização.
+function renderSuggestions() {
+  const suggestions = dashboard.suggestions ?? [];
+  byId("suggestions").hidden = suggestions.length === 0 || byId("search").value.trim() !== "";
+  byId("run-empty").hidden = suggestions.length > 0;
+  const key = JSON.stringify(suggestions);
+  const chips = byId("suggestion-list");
+  if (chips.dataset.state === key) return;
+  chips.dataset.state = key;
+  const accept = (id, title) => () => void change({ type: "suggestion", id, accept: true },
+    t("{0} foi adicionado.", title));
+  const iconFor = (id) => {
+    const icon = document.createElement("img");
+    icon.alt = "";
+    icon.hidden = true;
+    void loadIcon(id).then((source) => {
+      if (!source) return;
+      icon.src = source;
+      icon.hidden = false;
+    });
+    return icon;
+  };
+  const button = (className, label, hint, action) => {
+    const node = document.createElement("button");
+    node.type = "button";
+    node.className = className;
+    text(node, label);
+    node.title = hint;
+    node.setAttribute("aria-label", hint);
+    node.addEventListener("click", action);
+    return node;
+  };
+  chips.replaceChildren(...suggestions.map(({ id, title }) => {
+    const item = document.createElement("li");
+    const add = button("chip", "", `${t("Adicionar")} · ${title}`, accept(id, title));
+    const name = document.createElement("span");
+    text(name, title);
+    add.append(iconFor(id), name, "+");
+    item.append(add, button("chip-dismiss", "×", `${t("Não é um jogo")} · ${title}`,
+      () => void change({ type: "suggestion", id, accept: false })));
+    return item;
+  }));
+  byId("run-list").replaceChildren(...suggestions.map(({ id, title }) => {
+    const item = document.createElement("li");
+    const name = document.createElement("strong");
+    text(name, title);
+    const add = button("button", t("Adicionar"), `${t("Adicionar")} · ${title}`, accept(id, title));
+    item.append(iconFor(id), name, add);
+    return item;
+  }));
+}
+
 function renderCollection() {
+  renderSuggestions();
   const query = byId("search").value.trim().toLocaleLowerCase(locale);
   const games = gameRows();
   const visible = games.filter((row) => row.title.toLocaleLowerCase(locale).includes(query));
@@ -535,6 +772,8 @@ function renderCollection() {
     section.hidden = counts[index] === 0;
     text(section.querySelector(".group-count"), counts[index]);
   });
+  const borderless = [...retained].filter((id) => cardElements.get(id).button.checked).length;
+  text(byId("active-count"), t("{0} sem bordas", borderless));
   const live = visible.filter((row) => row.item?.open && row.item.applied).length;
   const liveCount = byId("running").querySelector(".live-count");
   liveCount.hidden = live === 0;
@@ -551,39 +790,6 @@ function renderCollection() {
   }
 }
 
-function renderStats() {
-  const games = [...dashboard.stats].sort((a, b) => b.seconds - a.seconds || b.activations - a.activations);
-  const seconds = games.reduce((sum, game) => sum + game.seconds, 0);
-  const activations = games.reduce((sum, game) => sum + game.activations, 0);
-  text(byId("stat-time"), formatDuration(seconds));
-  text(byId("stat-activations"), activations.toLocaleString(locale));
-  text(byId("stat-games"), games.length.toLocaleString(locale));
-  text(byId("stat-top"), games[0]?.title ?? "—");
-  const key = JSON.stringify(games.slice(0, 15));
-  const list = byId("stat-list");
-  byId("stat-empty").hidden = games.length > 0;
-  if (list.dataset.state === key) return;
-  list.dataset.state = key;
-  const max = Math.max(1, games[0]?.seconds ?? 1);
-  list.replaceChildren(...games.slice(0, 15).map((game) => {
-    const item = document.createElement("li");
-    const head = document.createElement("div");
-    head.className = "stat-head";
-    const name = document.createElement("strong");
-    text(name, game.title);
-    const detail = document.createElement("span");
-    text(detail, [formatDuration(game.seconds), t("{0} ativações", game.activations), formatSession(game)]
-      .filter(Boolean).join(" · "));
-    head.append(name, detail);
-    const bar = document.createElement("progress");
-    bar.max = max;
-    bar.value = game.seconds;
-    bar.setAttribute("aria-label", game.title);
-    item.append(head, bar);
-    return item;
-  }));
-}
-
 function renderHidden() {
   const entries = new Map();
   for (const game of dashboard.hidden) {
@@ -597,7 +803,7 @@ function renderHidden() {
   }
   const key = JSON.stringify([...entries.values()]);
   const list = byId("hidden-list");
-  text(byId("hidden-empty"), entries.size === 0 ? t("Nenhum. Oculte pelo menu ⋯ do card.")
+  text(byId("hidden-empty"), entries.size === 0 ? t("Nenhum. Oculte pelo ícone de ajustes do card.")
     : entries.size === 1 ? t("1 jogo oculto.") : t("{0} jogos ocultos.", entries.size));
   if (list.dataset.state === key) return;
   list.dataset.state = key;
@@ -643,19 +849,8 @@ function renderSettings() {
 }
 
 function render() {
-  text(byId("title"), t(pages[page][0]));
-  text(byId("description"), t(pages[page][1]));
-  const showingGames = page === "home";
-  byId("collection").hidden = !showingGames;
-  byId("add").hidden = !showingGames;
   byId("scan").disabled = catalogueStatus === "loading";
   text(byId("scan"), catalogueStatus === "loading" ? t("Buscando…") : t("Procurar agora"));
-  byId("stats").hidden = page !== "stats";
-  byId("settings").hidden = page !== "settings";
-  document.querySelectorAll("[data-page]").forEach((button) => {
-    if (button.dataset.page === page) button.setAttribute("aria-current", "page");
-    else button.removeAttribute("aria-current");
-  });
   if (!dashboard) return;
 
   syncTheme();
@@ -663,17 +858,38 @@ function render() {
     ? t("{0} na janela em foco", dashboard.shortcut.replaceAll("+", " + "))
     : t("Atalho global indisponível"));
   selectAutomation(dashboard.disableAutoApply ? 0 : dashboard.autoFullscreenAll ? 2 : 1);
-  if (showingGames) renderCollection();
-  if (page === "stats") renderStats();
-  if (page === "settings") renderSettings();
+  renderCollection();
+  placeOptions();
+  explainStuck();
+  if (panel === "settings") renderSettings();
 }
 
-function animate(target) {
-  animations.get(target)?.cancel();
-  if (matchMedia("(prefers-reduced-motion: reduce)").matches) return;
-  animations.set(target, target.animate([{ opacity: 0 }, { opacity: 1 }], {
-    duration: 260, easing: "ease-out",
-  }));
+// Configurações e Adicionar são painéis laterais; só um fica aberto.
+const panels = { settings: "open-settings", "add-panel": "add" };
+function openPanel(name) {
+  panel = name;
+  byId("card-dialog").close();
+  for (const [id, trigger] of Object.entries(panels)) {
+    byId(id).hidden = id !== name;
+    byId(trigger).setAttribute("aria-expanded", String(id === name));
+  }
+  byId("shade").hidden = !name;
+  render();
+  if (name) byId(name).querySelector("[data-close-panel]").focus();
+}
+
+// Abre a explicação sozinho, uma vez por janela de jogo, sem interromper outro diálogo.
+const explained = new Set();
+function explainStuck() {
+  if (panel || document.hidden || byId("card-dialog").open) return;
+  for (const entry of cardElements.values()) {
+    const item = entry.row.item;
+    if (item?.open && needsHelp(item) && (item.stuck || entry.row.autoId) && !explained.has(item.id)) {
+      explained.add(item.id);
+      void openOptions(entry.row);
+      return;
+    }
+  }
 }
 
 // Converte a tecla pressionada para o formato do atalho global (ex.: Ctrl+Alt+B).
@@ -723,15 +939,30 @@ async function installUpdate() {
     buttons.forEach((button) => { button.disabled = false; });
   }
 }
-document.querySelectorAll("[data-page]").forEach((button) => {
-  button.addEventListener("click", () => {
-    if (page === button.dataset.page) return;
-    page = button.dataset.page;
-    byId("search").value = "";
-    render();
-    animate(document.querySelector("main"));
-  });
+document.addEventListener("keydown", (event) => {
+  // Um seletor aberto consome o Esc antes (preventDefault).
+  if (event.key !== "Escape" || event.defaultPrevented) return;
+  if (byId("card-dialog").open) byId("card-dialog").close();
+  else if (panel) openPanel(null);
 });
+// Clicar fora fecha o menu do jogo; durante uma pergunta, só Cancelar ou X.
+document.addEventListener("pointerdown", (event) => {
+  const popover = byId("card-dialog");
+  if (popover.open && !popover.classList.contains("asking")
+    && !event.target.closest("#card-dialog, .options")) popover.close();
+});
+document.querySelector("main").addEventListener("scroll", () => {
+  const popover = byId("card-dialog");
+  if (popover.open && !popover.classList.contains("asking")) popover.close();
+});
+for (const [id, trigger] of Object.entries(panels)) {
+  byId(trigger).addEventListener("click", () => openPanel(panel === id ? null : id));
+}
+for (const button of document.querySelectorAll("[data-close-panel]")) {
+  button.addEventListener("click", () => openPanel(null));
+}
+byId("shade").addEventListener("click", () => openPanel(null));
+byId("window-choice").addEventListener("click", () => void openOptions(dialogEntry, true, true));
 document.querySelectorAll("[data-setting]").forEach((input) => {
   input.addEventListener("change", () => void change({ type: "setting", name: input.dataset.setting, value: input.checked }));
 });
@@ -770,8 +1001,82 @@ const selectSort = picker("sort", (value) => {
 });
 let sortOrder = selectSort(localStorage.getItem("ligagame.libraryOrder"));
 byId("scan").addEventListener("click", () => void scanInstalled(true));
-byId("add").addEventListener("click", () => void request("choose_executables"));
+byId("browse").addEventListener("click", () => void request("choose_executables"));
+void listen("tauri://drag-enter", () => byId("drop").classList.add("over"));
+void listen("tauri://drag-leave", () => byId("drop").classList.remove("over"));
+void listen("tauri://drag-drop", (event) => {
+  byId("drop").classList.remove("over");
+  const paths = (event.payload.paths ?? []).filter((path) => /\.exe$/i.test(path));
+  if (paths.length) void request("add_executables", { paths }, t("Jogo adicionado."));
+});
 byId("quit").addEventListener("click", () => void request("quit"));
+byId("ask-standard").addEventListener("change", updateAsk);
+byId("ask-compat").addEventListener("change", updateAsk);
+byId("ask-offline").addEventListener("change", updateAsk);
+byId("ask-window").addEventListener("change", updateAsk);
+byId("ask-close").addEventListener("click", () => byId("card-dialog").close());
+byId("stuck-cancel").addEventListener("click", () => {
+  const item = dialogItem();
+  const row = dialogEntry;
+  byId("card-dialog").close();
+  // Quando só a Compatibilidade funciona, cancelar também desfaz a tentativa pendente.
+  if (!needsHelp(item)) return;
+  void sequence([
+    item.managed && changeStep({ type: "toggle", id: item.id }),
+    row.autoId && changeStep({ type: "gameAutomation", id: row.autoId, value: false }),
+    changeStep({ type: "retry", id: item.id }),
+  ]);
+});
+byId("ask-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  if (byId("ask-compat").checked) {
+    if (byId("ask-offline").checked) void enableCompat();
+    return;
+  }
+  if (byId("ask-window").checked) {
+    if (byId("ask-offline").checked) void enableWindowMode();
+    return;
+  }
+  const entry = cardElements.get(dialogEntry.id);
+  localStorage.setItem(modeKey(dialogItem()), "standard");
+  byId("card-dialog").close();
+  if (entry) void oneClick(entry);
+});
+async function enableWindowMode() {
+  const row = dialogEntry;
+  const item = dialogItem();
+  if (!item) return;
+  byId("ask-activate").disabled = true;
+  const result = await sequence(windowModeSteps(item, row.autoId, true),
+    t("Modo janela ligado. Abra o jogo para aplicar."));
+  if (result) byId("card-dialog").close();
+  else updateAsk();
+}
+
+async function enableCompat() {
+  const row = dialogEntry;
+  const item = dialogItem();
+  byId("ask-activate").disabled = true;
+  text(byId("stuck-result"), "");
+  const result = await sequence([
+    item.managed && changeStep({ type: "toggle", id: item.id }),
+    changeStep({ type: "compat", id: item.id, value: true }),
+    !row.autoId && changeStep({ type: "gameAutomation", id: item.id, value: true }),
+  ]);
+  if (result && currentCard(item.id)?.compat) {
+    localStorage.setItem(modeKey(item), "compat");
+    text(byId("ask-done-text"), item.open
+      ? t("Modo Compatibilidade ativado. Feche e abra o jogo para concluir.")
+      : t("Modo Compatibilidade ativado. Abra o jogo: ele já vai entrar em tela cheia."));
+    byId("ask-form").hidden = true;
+    byId("ask-done").hidden = false;
+    byId("ask-close").focus();
+  } else {
+    // O aviso do rodapé fica atrás do diálogo, então o motivo da recusa aparece aqui.
+    text(byId("stuck-result"), byId("message").textContent);
+    updateAsk();
+  }
+}
 byId("choose-cover").addEventListener("click", () => {
   byId("card-dialog").close();
   void request("choose_cover", { id: dialogEntry.item.id }, t("Capa atualizada."));
@@ -784,51 +1089,32 @@ byId("hide-game").addEventListener("click", () => {
     row.game && changeStep({ type: "hideInstalled", id: row.game.id, value: true }),
   ], t("{0} foi ocultado. Mostre de novo em Configurações.", row.title));
 });
-byId("compat-confirm").addEventListener("change", (event) => {
-  byId("compat-action").disabled = !event.target.checked;
-});
-byId("compat-action").addEventListener("click", async () => {
+async function setCompat(value) {
   const saved = dialogEntry?.item;
   const item = dialogItem();
   if (!item) return;
-  const value = !item.compat;
+  byId("compat-switch").disabled = true;
   byId("compat-action").disabled = true;
+  text(byId("dialog-message"), "");
   await change({ type: "compat", id: item.id, value },
     value ? t("Mod instalado. Abra o jogo novamente para aplicar.") : t("Mod removido da pasta do jogo."));
   if (dialogEntry?.item === saved) renderCompat();
+}
+byId("compat-switch").addEventListener("change", (event) => {
+  // Ligar mostra o aviso e espera a confirmação; desligar remove na hora.
+  if (dialogItem()?.compat) void setCompat(false);
+  else byId("compat-note").hidden = !event.target.checked;
 });
-const selectPreset = picker("preset", async (value) => {
-  const entry = dialogEntry;
-  const item = dialogItem();
-  if (value === "3" && !(item.width && item.height)) {
-    // Sem resolução salva ainda: mostra os campos e só grava ao clicar em Salvar.
-    selectPreset(value);
-    showResolution(item, true);
-    byId("res-width").focus();
-    return;
-  }
-  const result = await change({ type: "preset", id: entry.item.id, value: Number(value) }, t("Modo salvo para a próxima ativação."));
-  if (result && dialogEntry === entry) {
-    selectPreset(value);
-    showResolution(dialogItem(), value === "3");
-  }
-});
-byId("resolution").addEventListener("submit", async (event) => {
-  event.preventDefault();
-  const entry = dialogEntry;
-  const width = Number(byId("res-width").value);
-  const height = Number(byId("res-height").value);
-  const result = await change({ type: "resolution", id: entry.item.id, width, height },
-    t("Resolução {0}×{1} salva para a próxima ativação.", width, height));
-  if (result && dialogEntry === entry) selectPreset(3);
-});
-byId("monitor").addEventListener("change", (event) => {
-  void change({ type: "monitor", id: dialogEntry.item.id, value: event.target.value || null },
-    t("Monitor salvo para a próxima ativação."));
-});
+byId("compat-action").addEventListener("click", () => void setCompat(true));
 byId("cursor-lock").addEventListener("change", (event) => {
   void change({ type: "cursorLock", id: dialogEntry.item.id, value: event.target.checked },
     event.target.checked ? t("O mouse ficará preso na janela do jogo.") : t("O mouse está livre de novo."));
+});
+byId("native-resolution").addEventListener("change", async (event) => {
+  const value = event.target.checked;
+  await change({ type: "nativeResolution", id: dialogEntry.item.id, value },
+    value ? t("O jogo vai abrir na resolução do monitor.") : t("Resolução anterior do jogo restaurada."));
+  renderNative();
 });
 const shortcutInput = byId("shortcut-input");
 shortcutInput.addEventListener("focus", () => { shortcutInput.value = t("Pressione a combinação…"); });
@@ -914,5 +1200,5 @@ void refresh();
 void scanInstalled();
 setInterval(refresh, 1500);
 setInterval(() => {
-  if (page === "home" && !document.hidden && !pending) void scanInstalled(true);
+  if (!document.hidden && !pending) void scanInstalled(true);
 }, 45000);

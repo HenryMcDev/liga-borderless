@@ -29,6 +29,8 @@ try {
 
     # O mod de compatibilidade (dinput8.dll de 32 e 64 bits) é embutido no executável.
     & (Join-Path $project 'compat-mod\build.ps1') -Offline:$Offline | Out-Null
+    # O mod do Modo janela (32 e 64 bits) também.
+    & (Join-Path $project 'window-mod\build.ps1') -Offline:$Offline | Out-Null
 
     $options = @('build', '--release', '--locked', '--manifest-path', (Join-Path $project 'Cargo.toml'))
     if ($Offline) { $options += '--offline' }
@@ -39,7 +41,7 @@ try {
     New-Item -ItemType Directory -Force -Path $destination | Out-Null
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'LICENSE') -Destination (Join-Path $destination 'LICENSE.txt')
     $release = Join-Path $project 'target\release'
-    Copy-Item -LiteralPath (Join-Path $release 'ligagame.exe') -Destination (Join-Path $destination 'Liga Borderless.exe')
+    Copy-Item -LiteralPath (Join-Path $release 'ligaborderless.exe') -Destination (Join-Path $destination 'Liga Borderless.exe')
     $loader = Join-Path $release 'WebView2Loader.dll'
     if (Test-Path -LiteralPath $loader) {
         Copy-Item -LiteralPath $loader -Destination $destination

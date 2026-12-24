@@ -268,6 +268,33 @@ fn registry_path(hive: HKEY, subkey: &str, name: &str, flags: u32) -> Option<Pat
     Some(PathBuf::from(std::ffi::OsString::from_wide(&buffer[..end])))
 }
 
+/// Cópias de um arquivo na pasta da Nuvem Steam, uma por conta usada neste computador.
+pub fn steam_cloud_files(app_id: u32, name: &str) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = Vec::new();
+    for root in steam_roots() {
+        let Ok(accounts) = std::fs::read_dir(root.join("userdata")) else {
+            continue;
+        };
+        for account in accounts.flatten() {
+            let file = account
+                .path()
+                .join(app_id.to_string())
+                .join("remote")
+                .join(name);
+            // A mesma pasta pode vir do registro e do caminho padrão, com outra grafia.
+            let same = |known: &PathBuf| {
+                known.to_string_lossy().replace('/', "\\").eq_ignore_ascii_case(
+                    &file.to_string_lossy().replace('/', "\\"),
+                )
+            };
+            if file.is_file() && !found.iter().any(same) {
+                found.push(file);
+            }
+        }
+    }
+    found
+}
+
 fn steam_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
     roots.extend(registry_path(

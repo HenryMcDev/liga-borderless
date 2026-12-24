@@ -54,8 +54,12 @@ impl Drop for DpiScope {
 
 const FRAME: i32 = 0x00cf0000;
 const EXTENDED_FRAME: i32 = 0x00020301;
-const FIRST_RETRY: Duration = Duration::from_secs(3);
-const MAX_RETRY: Duration = Duration::from_secs(30);
+/// Tempo para o jogo reagir a um ajuste antes de o app conferir o resultado.
+const FIRST_RETRY: Duration = Duration::from_millis(700);
+/// Só depois deste tempo sem ser desfeito o ajuste conta como definitivo.
+const STABLE: Duration = Duration::from_secs(5);
+/// Uma tentativa e, se preciso, um segundo método; depois o app para de insistir.
+const MAX_ATTEMPTS: u8 = 2;
 
 #[derive(Clone)]
 pub struct Window {
@@ -80,6 +84,18 @@ impl Window {
 
     pub fn minimized(&self) -> bool {
         unsafe { IsIconic(self.hwnd()) != 0 }
+    }
+
+    /// Vai para a barra de tarefas sem tirar o foco de quem está na frente.
+    pub fn minimize(&self) {
+        unsafe { ShowWindowAsync(self.hwnd(), SW_SHOWMINNOACTIVE) };
+    }
+
+    /// Volta da barra de tarefas, se ainda estiver lá.
+    pub fn unminimize(&self) {
+        if self.exists() && self.minimized() {
+            unsafe { ShowWindowAsync(self.hwnd(), SW_SHOWNOACTIVATE) };
+        }
     }
 
     pub fn layout(&self) -> io::Result<WindowLayout> {
@@ -109,20 +125,36 @@ pub struct Placement<'a> {
     pub preset: u8,
     pub monitor: Option<&'a str>,
     pub size: Option<(u32, u32)>,
+    /// Aprendido antes: este jogo só aceita a maximização.
+    pub maximize: bool,
 }
 
 pub struct Snapshot {
     pub window: Window,
+    /// Área interna que o próprio jogo escolheu antes de o app esticar a janela.
+    pub game_size: Option<(i32, i32)>,
+    /// Tamanho externo original: se o jogo só voltar a ele, não há resolução nova.
+    outer_size: (i32, i32),
     style: i32,
     ex_style: i32,
     placement: WINDOWPLACEMENT,
     preset: u8,
     monitor: usize,
     size: Option<(i32, i32)>,
+    /// Barra de menu original (comum em emuladores e jogos antigos); 0 se não havia.
+    menu: usize,
+    /// Já pedimos o tamanho do monitor; se não pegou, o jogo está desfazendo o ajuste.
+    resized: bool,
     refresh_frame: bool,
     pub confirmed: bool,
     next_adjustment: Instant,
-    retry_delay: Duration,
+    attempts: u8,
+    prefer_maximize: bool,
+    /// A janela precisou ser maximizada para cobrir o monitor.
+    pub used_maximize: bool,
+    confirmed_since: Option<Instant>,
+    /// O jogo desfez todos os ajustes: continuar só faria a janela piscar.
+    pub gave_up: bool,
 }
 
 impl Snapshot {
@@ -131,10 +163,15 @@ impl Snapshot {
             return Ok(());
         }
         let _dpi = DpiScope::physical();
-        let result = self.enforce(false);
+        let focused = unsafe { GetForegroundWindow() } == self.window.hwnd();
+        let gave_up = self.gave_up;
+        let result = self.enforce(false, focused);
+        if self.gave_up && !gave_up {
+            // Desistiu: devolve a janela como estava, em vez de deixá-la deformada.
+            self.restore()?;
+        }
         if matches!(result, Ok(true) | Err(_)) {
-            self.next_adjustment = Instant::now() + self.retry_delay;
-            self.retry_delay = (self.retry_delay * 2).min(MAX_RETRY);
+            self.next_adjustment = Instant::now() + FIRST_RETRY;
         }
         match result {
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(()),
@@ -142,7 +179,7 @@ impl Snapshot {
         }
     }
 
-    fn enforce(&mut self, initial: bool) -> io::Result<bool> {
+    fn enforce(&mut self, initial: bool, focused: bool) -> io::Result<bool> {
         self.confirmed = false;
         let hwnd = self.window.hwnd();
         let mut bounds = RECT {
@@ -176,9 +213,14 @@ impl Snapshot {
         let extended_flags = style(hwnd, GWL_EXSTYLE)?;
         let frame_changed = style_flags & FRAME != 0 || extended_flags & EXTENDED_FRAME != 0;
         let needs_topmost = self.preset == 2 && extended_flags & WS_EX_TOPMOST as i32 == 0;
-        // Uma janela maximizada fica presa à área de trabalho (acima da barra de tarefas)
-        // e o Windows a reencaixa ao trocar o quadro; ela precisa voltar ao estado normal.
-        let zoomed = self.preset != 1 && unsafe { IsZoomed(hwnd) } != 0;
+        let resize =
+            self.preset != 1 && rect_coordinates(window_rect(hwnd)?) != rect_coordinates(bounds);
+        // Uma janela maximizada com moldura fica presa à área de trabalho (acima da barra de
+        // tarefas) e precisa voltar ao estado normal. Sem moldura e cobrindo o monitor, a
+        // maximização é justamente o que mantém alguns jogos em tela cheia.
+        let zoomed =
+            self.preset != 1 && (frame_changed || resize) && unsafe { IsZoomed(hwnd) } != 0;
+        let has_menu = !unsafe { GetMenu(hwnd) }.is_null();
         let mut flags =
             SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING;
         if self.refresh_frame || frame_changed {
@@ -191,19 +233,74 @@ impl Snapshot {
             flags |= SWP_NOMOVE | SWP_NOSIZE;
         }
 
-        let resize =
-            self.preset != 1 && rect_coordinates(window_rect(hwnd)?) != rect_coordinates(bounds);
-        if !self.refresh_frame && !frame_changed && !needs_topmost && !resize && !zoomed {
+        if !self.refresh_frame
+            && !frame_changed
+            && !needs_topmost
+            && !resize
+            && !zoomed
+            && !has_menu
+        {
             self.confirmed = true;
-            if Instant::now() >= self.next_adjustment {
-                self.retry_delay = FIRST_RETRY;
+            self.gave_up = false;
+            let since = *self.confirmed_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= STABLE {
+                self.attempts = 0;
+                self.resized = false;
             }
             return Ok(false);
         }
+        self.confirmed_since = None;
         if !initial && Instant::now() < self.next_adjustment {
             return Ok(false);
         }
+        // Janela fora do lugar: o tamanho veio do jogo (primeira vez ou troca nas opções).
+        if (resize || frame_changed) && unsafe { IsZoomed(hwnd) } == 0 {
+            let outer = window_rect(hwnd)?;
+            let outer = (outer.right - outer.left, outer.bottom - outer.top);
+            if initial || frame_changed || outer != self.outer_size {
+                if let Some(area) = client_area(hwnd) {
+                    self.game_size = Some((area.right - area.left, area.bottom - area.top));
+                }
+            }
+        }
+        // A moldura voltou depois de um ajuste: o jogo recria a janela e insistir só pisca.
+        if self.attempts >= MAX_ATTEMPTS || (self.resized && frame_changed) {
+            self.gave_up = true;
+            return Ok(false);
+        }
         ensure_responsive(hwnd)?;
+        // Jogos como Metal Gear Rising desfazem qualquer redimensionamento vindo de fora,
+        // mas aceitam a maximização, que sem moldura cobre o monitor inteiro. Maximizar ativa
+        // a janela, por isso só acontece com o jogo em foco.
+        let full_monitor = matches!(self.preset, 0 | 2);
+        let on_target = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) } as usize
+            == self.monitor;
+        if resize
+            && (self.resized || self.prefer_maximize)
+            && !frame_changed
+            && !zoomed
+            && full_monitor
+            && on_target
+        {
+            if !focused {
+                return Ok(false);
+            }
+            unsafe { ShowWindowAsync(hwnd, SW_MAXIMIZE) };
+            self.attempts += 1;
+            self.used_maximize = true;
+            return Ok(true);
+        }
+        if has_menu {
+            // Falhar aqui não impede o restante: a janela só fica com o menu visível.
+            unsafe { SetMenu(hwnd, null_mut()) };
+            flags |= SWP_FRAMECHANGED;
+        }
+        if self.prefer_maximize && full_monitor {
+            // Só tira a moldura e leva ao monitor; redimensionar faria a janela deste jogo crescer.
+            flags |= SWP_NOSIZE;
+        } else {
+            self.resized |= resize;
+        }
         self.refresh_frame |= frame_changed;
         // Limpar WS_MAXIMIZE junto com a moldura tira o estado maximizado na mesma escrita,
         // sem depender da ordem em que o jogo processa mensagens; restore() devolve o
@@ -228,6 +325,9 @@ impl Snapshot {
             )
         })?;
         self.refresh_frame = false;
+        if !(self.prefer_maximize && full_monitor) {
+            self.attempts += 1;
+        }
         Ok(true)
     }
 
@@ -238,8 +338,14 @@ impl Snapshot {
         let _dpi = DpiScope::physical();
         let hwnd = self.window.hwnd();
         ensure_responsive(hwnd)?;
-        write_style(hwnd, GWL_STYLE, self.style)?;
+        // Manter o bit de maximizada deixa o SetWindowPlacement desfazer a maximização de
+        // verdade; apagá-lo aqui deixaria a janela do tamanho do monitor.
+        let maximized = style(hwnd, GWL_STYLE)? & WS_MAXIMIZE as i32;
+        write_style(hwnd, GWL_STYLE, self.style | maximized)?;
         write_style(hwnd, GWL_EXSTYLE, self.ex_style)?;
+        if self.menu != 0 && unsafe { IsMenu(self.menu as HMENU) } != 0 {
+            unsafe { SetMenu(hwnd, self.menu as HMENU) };
+        }
         let z_order = if self.ex_style & WS_EX_TOPMOST as i32 == 0 {
             HWND_NOTOPMOST
         } else {
@@ -362,23 +468,32 @@ pub fn apply(window: &Window, layout: &Placement, activate: bool) -> io::Result<
         .monitor
         .and_then(monitor_by_name)
         .unwrap_or_else(|| unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) } as usize);
+    let outer = window_rect(hwnd)?;
     let mut snapshot = Snapshot {
         window: window.clone(),
+        game_size: None,
+        outer_size: (outer.right - outer.left, outer.bottom - outer.top),
         style: style(hwnd, GWL_STYLE)?,
         ex_style: style(hwnd, GWL_EXSTYLE)?,
         placement,
         preset,
         monitor,
         size,
+        menu: unsafe { GetMenu(hwnd) } as usize,
+        resized: false,
         refresh_frame: true,
         confirmed: false,
         next_adjustment: Instant::now() + FIRST_RETRY,
-        retry_delay: FIRST_RETRY * 2,
+        attempts: 0,
+        prefer_maximize: layout.maximize,
+        used_maximize: false,
+        confirmed_since: None,
+        gave_up: false,
     };
     if window.minimized() {
         return Ok(snapshot);
     }
-    if let Err(error) = snapshot.enforce(true) {
+    if let Err(error) = snapshot.enforce(true, false) {
         if error.kind() == io::ErrorKind::WouldBlock {
             return Err(error);
         }
@@ -395,6 +510,55 @@ pub fn apply(window: &Window, layout: &Placement, activate: bool) -> io::Result<
         unsafe { SetForegroundWindow(hwnd) };
     }
     Ok(snapshot)
+}
+
+/// Resolução do jogo diferente da do monitor onde ele está.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Mismatch {
+    pub width: i32,
+    pub height: i32,
+    pub monitor_width: i32,
+    pub monitor_height: i32,
+    /// Informada pelo Modo janela; sem ele é uma estimativa pelo tamanho da janela.
+    pub exact: bool,
+}
+
+/// `game_size` é o tamanho que a janela tinha antes do app, usado quando não há o mod.
+pub fn mismatch(window: &Window, game_size: Option<(i32, i32)>) -> Option<Mismatch> {
+    let _dpi = DpiScope::physical();
+    let hwnd = window.hwnd();
+    let published = unsafe { GetPropW(hwnd, wide("LigaBorderless.Resolution").as_ptr()) } as usize;
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let bounds = monitor_bounds(monitor).ok()?;
+    compare(
+        (published != 0).then_some(((published >> 16) as i32 & 0xffff, published as i32 & 0xffff)),
+        game_size,
+        (bounds.right - bounds.left, bounds.bottom - bounds.top),
+    )
+}
+
+fn compare(
+    published: Option<(i32, i32)>,
+    estimated: Option<(i32, i32)>,
+    monitor: (i32, i32),
+) -> Option<Mismatch> {
+    let exact = published.is_some();
+    let (width, height) = published.or(estimated)?;
+    let differs = if exact {
+        (width, height) != monitor
+    } else {
+        // Estimativa: só avisa quando é menor, e ignora janelas pequenas (launchers e avisos).
+        width >= 640 && height >= 400 && (width < monitor.0 || height < monitor.1)
+            && !(width >= monitor.0 && height >= monitor.1 - 100)
+    };
+    differs.then_some(Mismatch {
+        width,
+        height,
+        monitor_width: monitor.0,
+        monitor_height: monitor.1,
+        exact,
+    })
 }
 
 /// Tema dos aplicativos escolhido no Windows (Configurações > Personalização > Cores).
@@ -902,6 +1066,7 @@ mod tests {
             preset: 0,
             monitor: None,
             size: None,
+            maximize: false,
         };
         let snapshot = apply(&window, &layout, false).expect("apply");
         pump_messages();
@@ -925,6 +1090,231 @@ mod tests {
         assert_eq!(applied, (rect_coordinates(monitor), 0, 0));
         assert_eq!(restored.0, FRAME);
         assert_ne!(restored.1, 0, "a janela deveria voltar maximizada");
+    }
+
+    /// Imita o Metal Gear Rising: todo redimensionamento comum é trocado pelo tamanho
+    /// anterior mais a moldura; a maximização é aceita.
+    unsafe extern "system" fn stubborn_proc(
+        hwnd: HWND,
+        message: u32,
+        wparam: usize,
+        lparam: isize,
+    ) -> isize {
+        if message == WM_SIZE && wparam == SIZE_RESTORED as usize {
+            let stored = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+            if stored != 0 {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                let (width, height) = ((stored & 0xffff) as i32, (stored >> 16) as i32);
+                SetWindowPos(hwnd, null_mut(), 0, 0, width + 6, height + 29, SWP_NOMOVE | SWP_NOZORDER);
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, (width + 6 | (height + 29) << 16) as isize);
+            }
+        }
+        DefWindowProcW(hwnd, message, wparam, lparam)
+    }
+
+    #[test]
+    fn game_that_undoes_resizing_is_maximized_and_restores() {
+        let _dpi = DpiScope::physical();
+        let class = wide("LigaStubbornGame");
+        let mut definition: WNDCLASSW = unsafe { std::mem::zeroed() };
+        definition.lpfnWndProc = Some(stubborn_proc);
+        definition.lpszClassName = class.as_ptr();
+        unsafe { RegisterClassW(&definition) };
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                class.as_ptr(),
+                class.as_ptr(),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                0,
+                0,
+                640,
+                480,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+            )
+        };
+        assert!(!hwnd.is_null(), "{}", io::Error::last_os_error());
+        pump_messages();
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, (640 | 480 << 16) as isize) };
+        let mut pid = 0;
+        let thread = unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        let window = Window {
+            handle: hwnd as usize,
+            pid,
+            thread,
+            title: String::new(),
+            key: String::new(),
+            path: None,
+        };
+        let layout = Placement {
+            preset: 0,
+            monitor: None,
+            size: None,
+            maximize: false,
+        };
+        let mut snapshot = apply(&window, &layout, false).expect("apply");
+        pump_messages();
+        let monitor = rect_coordinates(
+            monitor_bounds(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }).unwrap(),
+        );
+        assert_ne!(rect_coordinates(window_rect(hwnd).unwrap()), monitor, "o jogo deveria resistir");
+
+        // Sem foco, nada de maximizar (roubaria a tela de outro programa).
+        snapshot.next_adjustment = Instant::now();
+        snapshot.enforce(false, false).unwrap();
+        pump_messages();
+        assert_eq!(unsafe { IsZoomed(hwnd) }, 0);
+
+        snapshot.enforce(false, true).unwrap();
+        pump_messages();
+        assert_eq!(rect_coordinates(window_rect(hwnd).unwrap()), monitor);
+        assert!(!snapshot.enforce(false, true).unwrap(), "não deve mexer de novo");
+        assert!(snapshot.confirmed);
+
+        snapshot.restore().expect("restore");
+        pump_messages();
+        let restored = (unsafe { IsZoomed(hwnd) }, style(hwnd, GWL_STYLE).unwrap() & FRAME);
+
+        // Com o método aprendido, não há redimensionamento antes de maximizar.
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, (640 | 480 << 16) as isize) };
+        let size = |rect: (i32, i32, i32, i32)| (rect.2 - rect.0, rect.3 - rect.1);
+        let before = size(rect_coordinates(window_rect(hwnd).unwrap()));
+        let learned = Placement {
+            preset: 0,
+            monitor: None,
+            size: None,
+            maximize: true,
+        };
+        let mut again = apply(&window, &learned, false).expect("apply");
+        pump_messages();
+        // No máximo o passo da própria moldura, sem ir e voltar do tamanho do monitor.
+        let after = size(rect_coordinates(window_rect(hwnd).unwrap()));
+        assert!(after.0 <= before.0 + 6 && after.1 <= before.1 + 29, "{before:?} -> {after:?}");
+        again.next_adjustment = Instant::now();
+        again.enforce(false, true).unwrap();
+        pump_messages();
+        assert_eq!(rect_coordinates(window_rect(hwnd).unwrap()), monitor);
+        again.restore().expect("restore");
+        unsafe { DestroyWindow(hwnd) };
+        assert_eq!(restored, (0, FRAME));
+    }
+
+    #[test]
+    fn stops_insisting_when_the_game_keeps_restoring_its_frame() {
+        let _dpi = DpiScope::physical();
+        let class = wide("STATIC");
+        let title = wide("LigaGame stubborn frame");
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                class.as_ptr(),
+                title.as_ptr(),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                40,
+                40,
+                500,
+                400,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+            )
+        };
+        assert!(!hwnd.is_null(), "{}", io::Error::last_os_error());
+        let mut pid = 0;
+        let thread = unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        let window = Window {
+            handle: hwnd as usize,
+            pid,
+            thread,
+            title: String::new(),
+            key: String::new(),
+            path: None,
+        };
+        let layout = Placement {
+            preset: 0,
+            monitor: None,
+            size: None,
+            maximize: false,
+        };
+        let original = style(hwnd, GWL_STYLE).unwrap();
+        let mut snapshot = apply(&window, &layout, false).expect("apply");
+        let mut adjustments = 1;
+        for _ in 0..8 {
+            pump_messages();
+            write_style(hwnd, GWL_STYLE, original).unwrap();
+            snapshot.next_adjustment = Instant::now();
+            adjustments += u8::from(snapshot.enforce(false, false).unwrap());
+        }
+        snapshot.restore().expect("restore");
+        unsafe { DestroyWindow(hwnd) };
+        assert_eq!(adjustments, 1);
+        assert!(snapshot.gave_up);
+    }
+
+    #[test]
+    fn menu_bar_is_hidden_and_restored() {
+        let _dpi = DpiScope::physical();
+        let class = wide("STATIC");
+        let title = wide("LigaGame emulator menu");
+        let menu = unsafe { CreateMenu() };
+        unsafe { AppendMenuW(menu, MF_STRING, 1, wide("Arquivo").as_ptr()) };
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                class.as_ptr(),
+                title.as_ptr(),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                60,
+                60,
+                500,
+                400,
+                null_mut(),
+                menu,
+                null_mut(),
+                null_mut(),
+            )
+        };
+        assert!(!hwnd.is_null(), "{}", io::Error::last_os_error());
+        let mut pid = 0;
+        let thread = unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        let window = Window {
+            handle: hwnd as usize,
+            pid,
+            thread,
+            title: String::new(),
+            key: String::new(),
+            path: None,
+        };
+        let layout = Placement {
+            preset: 0,
+            monitor: None,
+            size: None,
+            maximize: false,
+        };
+        let snapshot = apply(&window, &layout, false).expect("apply");
+        pump_messages();
+        let hidden = unsafe { GetMenu(hwnd) }.is_null();
+        snapshot.restore().expect("restore");
+        pump_messages();
+        let restored = unsafe { GetMenu(hwnd) };
+        unsafe { DestroyWindow(hwnd) };
+        assert!(hidden);
+        assert_eq!(restored, menu);
+    }
+
+    #[test]
+    fn warns_only_when_the_game_resolution_differs_from_the_monitor() {
+        let monitor = (1920, 1080);
+        assert!(compare(Some((1280, 720)), None, monitor).is_some_and(|found| found.exact));
+        assert_eq!(compare(Some(monitor), Some((800, 600)), monitor), None);
+        assert!(compare(None, Some((1280, 720)), monitor).is_some_and(|found| !found.exact));
+        assert_eq!(compare(None, Some((1936, 1119)), monitor), None);
+        assert_eq!(compare(None, Some((400, 300)), monitor), None);
+        assert_eq!(compare(None, None, monitor), None);
     }
 
     #[test]
@@ -963,6 +1353,7 @@ mod tests {
             preset: 3,
             monitor: None,
             size: Some((640, 480)),
+            maximize: false,
         };
         let snapshot = apply(&window, &layout, false).expect("apply");
         pump_messages();

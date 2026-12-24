@@ -15,6 +15,10 @@ const PROXY: &str = "dinput8.dll";
 const MARKER: &[u8] = b"LIGA-BORDERLESS-COMPAT-MOD-V1";
 const MOD_X86: &[u8] = include_bytes!("../compat-mod/dist/dinput8-x86.dll");
 const MOD_X64: &[u8] = include_bytes!("../compat-mod/dist/dinput8-x64.dll");
+/// Mod do Modo janela (`window-mod/`): o mesmo arquivo, com o nome que o jogo carrega.
+const WINDOW_MARKER: &[u8] = b"LIGA-BORDERLESS-WINDOW-V1";
+const WINDOW_X86: &[u8] = include_bytes!("../window-mod/dist/window-x86.dll");
+const WINDOW_X64: &[u8] = include_bytes!("../window-mod/dist/window-x64.dll");
 const MACHINE_X86: u16 = 0x014c;
 const MACHINE_X64: u16 = 0x8664;
 const ERROR_SHARING_VIOLATION: i32 = 32;
@@ -211,8 +215,240 @@ fn friendly(error: io::Error) -> io::Error {
     }
 }
 
-/// Instala o mod ao lado do executável, depois de todas as verificações de segurança.
-pub fn install(executable: &Path) -> io::Result<()> {
+/// Jogos em Unreal Engine 3 recriam a própria janela e desfazem o modo sem bordas, então o
+/// app já avisa sem tentar. Reconhecidos pela estrutura `Binaries\Win32` + `*Game\CookedPC*`.
+fn unreal3(executable: &Path) -> bool {
+    let named = |path: &Path, names: &[&str]| {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| names.iter().any(|expected| name.eq_ignore_ascii_case(expected)))
+    };
+    let Some(platform) = executable.parent() else {
+        return false;
+    };
+    let Some(binaries) = platform.parent() else {
+        return false;
+    };
+    let Some(root) = binaries.parent() else {
+        return false;
+    };
+    named(platform, &["Win32", "Win64"])
+        && named(binaries, &["Binaries"])
+        && fs::read_dir(root).is_ok_and(|entries| {
+            entries.flatten().any(|entry| {
+                entry.file_name().to_string_lossy().to_lowercase().ends_with("game")
+                    && ["CookedPC", "CookedPCConsole"]
+                        .iter()
+                        .any(|cooked| entry.path().join(cooked).is_dir())
+            })
+        })
+}
+
+/// O jogo só fica sem bordas com o mod, e o mod pode ser instalado nele.
+pub fn needed(executable: &Path) -> bool {
+    unreal3(executable) && check(executable).is_ok()
+}
+
+/// Bibliotecas gráficas e de controle que jogos usam e programas comuns quase nunca importam.
+const GAME_IMPORTS: &[&str] = &[
+    "d3d8.dll", "d3d9.dll", "d3d10.dll", "d3d11.dll", "d3d12.dll", "ddraw.dll", "opengl32.dll",
+    "vulkan-1.dll", "dinput.dll", "dinput8.dll", "xinput1_3.dll", "xinput1_4.dll",
+    "xinput9_1_0.dll", "unityplayer.dll", "sdl2.dll", "sdl3.dll",
+];
+
+/// Palpite para sugerir um programa aberto como jogo; a decisão continua sendo da pessoa.
+pub fn looks_like_game(executable: &Path) -> bool {
+    let lower = executable.to_string_lossy().to_lowercase().replace('/', "\\");
+    if lower.contains(r"\windows\") || lower.contains(r"\windowsapps\microsoft.") {
+        return false;
+    }
+    // Executáveis enormes não são lidos inteiros só para um palpite.
+    if fs::metadata(executable).map_or(true, |file| file.len() > 256 * 1024 * 1024) {
+        return false;
+    }
+    fs::read(executable)
+        .ok()
+        .and_then(|bytes| pe_imports(&bytes))
+        .is_some_and(|(_, imports)| {
+            imports.iter().any(|name| GAME_IMPORTS.contains(&name.as_str()))
+        })
+}
+
+/// O mod pode ser instalado neste jogo, mesmo que ele não precise.
+pub fn available(executable: &Path) -> bool {
+    check(executable).is_ok()
+}
+
+/// Versão do DirectX que o executável carrega, para distinguir versões do mesmo jogo.
+pub fn graphics(executable: &Path) -> Option<&'static str> {
+    if fs::metadata(executable).map_or(true, |file| file.len() > 256 * 1024 * 1024) {
+        return None;
+    }
+    let (_, imports) = pe_imports(&fs::read(executable).ok()?)?;
+    [
+        ("d3d12.dll", "DX12"),
+        ("d3d11.dll", "DX11"),
+        ("d3d10.dll", "DX10"),
+        ("d3d9.dll", "DX9"),
+        ("d3d8.dll", "DX8"),
+    ]
+    .into_iter()
+    .find(|(library, _)| imports.iter().any(|name| name == library))
+    .map(|(_, label)| label)
+}
+
+/// Nomes com que o Modo janela entra neste jogo: `d3d9.dll` no DirectX 9 e, nos que criam a
+/// tela pela DXGI, `dinput8.dll` (só se o jogo já carregar esse arquivo).
+fn window_files(imports: &[String]) -> Vec<&'static str> {
+    let imports = |library: &str| imports.iter().any(|name| name == library);
+    let mut files = Vec::new();
+    if imports("d3d9.dll") {
+        files.push("d3d9.dll");
+    }
+    if imports("dxgi.dll") && imports(PROXY) {
+        files.push(PROXY);
+    }
+    files
+}
+
+fn window_mod(path: &Path) -> bool {
+    fs::read(path).is_ok_and(|bytes| contains(&bytes, WINDOW_MARKER))
+}
+
+/// Verificações do Modo janela; devolve o mod da arquitetura do jogo e onde ele deve ficar.
+fn window_check(executable: &Path) -> io::Result<(&'static [u8], Vec<PathBuf>)> {
+    let (machine, imports) = safe_to_modify(executable)?;
+    let files = window_files(&imports);
+    if files.is_empty() {
+        return Err(io::Error::other("O Modo janela não se aplica a este jogo."));
+    }
+    let payload = match machine {
+        MACHINE_X86 => WINDOW_X86,
+        MACHINE_X64 => WINDOW_X64,
+        _ => return Err(io::Error::other("Arquitetura do jogo não suportada.")),
+    };
+    let paths: Vec<PathBuf> = files.iter().map(|file| executable.with_file_name(file)).collect();
+    if let Some(taken) = paths.iter().find(|path| path.exists() && !window_mod(path)) {
+        return Err(refuse(format!(
+            "Já existe outro arquivo em {} (de outro mod). O Liga Borderless não vai sobrescrevê-lo.",
+            taken.display()
+        )));
+    }
+    Ok((payload, paths))
+}
+
+/// `None` quando o Modo janela não se aplica; senão, os arquivos que este executável usa.
+pub fn window_targets(executable: &Path) -> Option<Vec<PathBuf>> {
+    window_check(executable).ok().map(|(_, paths)| paths)
+}
+
+/// Só olha os arquivos deste executável: outra versão do jogo na mesma pasta tem os dela.
+pub fn window_installed(targets: &[PathBuf]) -> bool {
+    targets.iter().all(|path| window_mod(path))
+}
+
+pub fn window_install(executable: &Path) -> io::Result<()> {
+    let (payload, paths) = window_check(executable)?;
+    for path in paths {
+        write_atomic(&path, payload)?;
+    }
+    Ok(())
+}
+
+/// Remove só os arquivos do Modo janela que este executável usa: outra versão do jogo na mesma
+/// pasta mantém o dela.
+pub fn window_remove(executable: &Path) -> io::Result<()> {
+    let bytes = fs::read(executable)?;
+    let (_, imports) = pe_imports(&bytes)
+        .ok_or_else(|| io::Error::other("O executável do jogo não pôde ser lido."))?;
+    for file in window_files(&imports) {
+        let path = executable.with_file_name(file);
+        if window_mod(&path) {
+            fs::remove_file(path)?;
+        }
+    }
+    Ok(())
+}
+
+/// Argumento com que o app se reabre como administrador só para mexer no mod de um jogo.
+pub const ELEVATED_ARGUMENT: &str = "--window-mode";
+
+fn window_change(executable: &Path, install: bool) -> io::Result<()> {
+    if install {
+        window_install(executable)
+    } else {
+        window_remove(executable)
+    }
+}
+
+/// Liga ou desliga o Modo janela. Se o Windows negar a pasta (Program Files, por exemplo),
+/// pede a permissão de administrador só para essa operação.
+pub fn window_set(executable: &Path, install: bool) -> io::Result<()> {
+    // As recusas do app (jogo online, arquivo de outro mod) saem antes: não se elevam.
+    if install {
+        window_check(executable)?;
+    }
+    match window_change(executable, install) {
+        // Só o tipo importa: o erro da gravação temporária chega sem o código do Windows.
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => elevate(executable, install),
+        result => result.map_err(friendly),
+    }
+}
+
+/// O lado elevado: devolve o código de saída do processo.
+pub fn run_elevated(arguments: &[std::ffi::OsString]) -> i32 {
+    let [action, executable] = arguments else {
+        return 2;
+    };
+    let install = match action.to_str() {
+        Some("on") => true,
+        Some("off") => false,
+        _ => return 2,
+    };
+    i32::from(window_change(Path::new(executable), install).is_err())
+}
+
+fn elevate(executable: &Path, install: bool) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::{
+        Foundation::CloseHandle,
+        System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE},
+        UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW},
+    };
+    let wide = |text: &std::ffi::OsStr| text.encode_wide().chain(Some(0)).collect::<Vec<u16>>();
+    let verb = wide("runas".as_ref());
+    let program = wide(std::env::current_exe()?.as_os_str());
+    // Caminhos do Windows não têm aspas, então elas bastam para proteger os espaços.
+    let action = if install { "on" } else { "off" };
+    let parameters = wide(
+        format!("{ELEVATED_ARGUMENT} {action} \"{}\"", executable.display()).as_ref(),
+    );
+    // SAFETY: a estrutura zerada é válida e os textos vivem até o fim da chamada.
+    unsafe {
+        let mut info: SHELLEXECUTEINFOW = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+        info.fMask = SEE_MASK_NOCLOSEPROCESS;
+        info.lpVerb = verb.as_ptr();
+        info.lpFile = program.as_ptr();
+        info.lpParameters = parameters.as_ptr();
+        if ShellExecuteExW(&mut info) == 0 || info.hProcess.is_null() {
+            return Err(refuse("A permissão de administrador não foi concedida. Nada foi alterado."));
+        }
+        WaitForSingleObject(info.hProcess, INFINITE);
+        let mut code = 1;
+        GetExitCodeProcess(info.hProcess, &mut code);
+        CloseHandle(info.hProcess);
+        if code != 0 {
+            return Err(io::Error::other(
+                "Não foi possível alterar a pasta do jogo. Feche o jogo e tente novamente.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Recusa jogos online e com anti-cheat; devolve a arquitetura e as DLLs importadas.
+fn safe_to_modify(executable: &Path) -> io::Result<(u16, Vec<String>)> {
     let key = executable
         .file_stem()
         .map(|stem| stem.to_string_lossy().to_lowercase())
@@ -229,8 +465,12 @@ pub fn install(executable: &Path) -> io::Result<()> {
         )));
     }
     let bytes = fs::read(executable)?;
-    let (machine, imports) = pe_imports(&bytes)
-        .ok_or_else(|| io::Error::other("O executável do jogo não pôde ser lido."))?;
+    pe_imports(&bytes).ok_or_else(|| io::Error::other("O executável do jogo não pôde ser lido."))
+}
+
+/// Verificações do Modo compatibilidade; devolve o mod da arquitetura do jogo.
+fn check(executable: &Path) -> io::Result<&'static [u8]> {
+    let (machine, imports) = safe_to_modify(executable)?;
     if !imports.iter().any(|name| name == PROXY) {
         return Err(io::Error::other(
             "Este jogo não carrega dinput8.dll, então o modo compatibilidade não se aplica a ele.",
@@ -241,13 +481,18 @@ pub fn install(executable: &Path) -> io::Result<()> {
         MACHINE_X64 => MOD_X64,
         _ => return Err(io::Error::other("Arquitetura do jogo não suportada.")),
     };
-    let destination = proxy_path(executable)?;
-    if destination.exists() && !installed(executable) {
+    if proxy_path(executable)?.exists() && !installed(executable) {
         return Err(refuse(
             "Já existe outro dinput8.dll na pasta do jogo (provavelmente de outro mod). O Liga Borderless não vai sobrescrevê-lo.",
         ));
     }
-    write_atomic(&destination, payload).map_err(friendly)
+    Ok(payload)
+}
+
+/// Instala o mod ao lado do executável, depois de todas as verificações de segurança.
+pub fn install(executable: &Path) -> io::Result<()> {
+    let payload = check(executable)?;
+    write_atomic(&proxy_path(executable)?, payload).map_err(friendly)
 }
 
 /// Remove o mod, apagando apenas o arquivo instalado pelo Liga Borderless.
@@ -322,6 +567,62 @@ mod tests {
         let (_root, executable) = game("cs2");
         assert_eq!(install(&executable).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
         assert!(!proxy_path(&executable).unwrap().exists());
+    }
+
+    #[test]
+    fn suggests_programs_that_use_game_libraries() {
+        let (_root, executable) = game("Jogo Solto");
+        assert!(looks_like_game(&executable));
+        fs::write(&executable, MOD_X86).unwrap(); // importa só bibliotecas do sistema
+        assert!(!looks_like_game(&executable));
+    }
+
+    #[test]
+    fn only_unreal3_games_need_the_mod_up_front() {
+        let (_root, executable) = game("Single Player Game");
+        assert!(!needed(&executable));
+        let root = game_root(&executable);
+        fs::create_dir_all(root.join("SingleGame").join("CookedPCConsole")).unwrap();
+        assert!(needed(&executable));
+        fs::create_dir_all(root.join("BattlEye")).unwrap();
+        assert!(!needed(&executable));
+    }
+
+    #[test]
+    fn window_mode_follows_the_directx_version_and_keeps_foreign_files() {
+        let (_root, executable) = game("Jogo DirectX 9");
+        let mut image = fs::read(&executable).unwrap();
+        // A importação fica onde o MOD_X86 tinha kernel32.dll.
+        let at = MOD_X86.windows(12).position(|window| window.eq_ignore_ascii_case(b"kernel32.dll")).unwrap();
+        image[at..at + 12].copy_from_slice(b"d3d9.dll\0\0\0\0");
+        fs::write(&executable, image).unwrap();
+        let library = executable.with_file_name("d3d9.dll");
+
+        assert_eq!(graphics(&executable), Some("DX9"));
+        assert!(!window_installed(&window_targets(&executable).unwrap()));
+        window_install(&executable).unwrap();
+        assert!(window_installed(&window_targets(&executable).unwrap()));
+        // O dinput8.dll de outra versão na mesma pasta não liga a chave desta.
+        let targets = window_targets(&executable).unwrap();
+        fs::write(executable.with_file_name(PROXY), WINDOW_X86).unwrap();
+        fs::remove_file(&library).unwrap();
+        assert!(!window_installed(&targets));
+        window_install(&executable).unwrap();
+        window_remove(&executable).unwrap();
+        assert!(!library.exists());
+
+        fs::write(&library, b"outro mod").unwrap();
+        assert_eq!(window_targets(&executable), None);
+        assert!(window_install(&executable).is_err());
+        window_remove(&executable).unwrap();
+        assert_eq!(fs::read(&library).unwrap(), b"outro mod");
+    }
+
+    #[test]
+    fn window_mode_is_refused_for_online_games() {
+        let (_root, executable) = game("cs2");
+        assert_eq!(window_targets(&executable), None);
+        assert_eq!(window_install(&executable).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
     }
 
     #[test]

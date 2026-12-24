@@ -6,6 +6,8 @@
 /app/.toolchain/
 /app/compat-mod/target/
 /app/compat-mod/dist/
+/app/window-mod/target/
+/app/window-mod/dist/
 /app/gen/schemas/
 
 # Sistema e editores

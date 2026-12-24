@@ -2,7 +2,9 @@
 
 mod compat;
 mod cover;
+mod emulators;
 mod engine;
+mod gameres;
 mod installed;
 mod online;
 mod startup;
@@ -78,6 +80,28 @@ async fn window_icon(app: AppHandle, id: String) -> Result<Option<String>, Strin
     tauri::async_runtime::spawn_blocking(move || path.as_deref().and_then(windows::executable_icon))
         .await
         .map_err(|error| error.to_string())
+}
+
+/// Diz se dá para oferecer o Modo compatibilidade antes de ativar a tela cheia.
+#[tauri::command]
+async fn compat_available(app: AppHandle, id: String) -> Result<bool, String> {
+    let path = engine_task(app, move |_, engine| {
+        Ok(engine.executable_path(&id).map(str::to_owned))
+    })
+    .await?;
+    tauri::async_runtime::spawn_blocking(move || {
+        path.is_some_and(|path| {
+            let path = std::path::Path::new(&path);
+            // O mod é para jogos; num emulador ele não ajuda.
+            let emulator = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .is_some_and(|stem| emulators::find(stem).is_some());
+            !emulator && compat::available(path)
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -180,7 +204,7 @@ async fn register_games(
     app: AppHandle,
     paths: Vec<PathBuf>,
     title: Option<String>,
-    configure_automation: bool,
+    configure_automation: Option<bool>,
 ) -> Result<Dashboard, String> {
     engine_task(app, move |state, engine| {
         let result = engine.add_executables(paths, title.as_deref(), configure_automation);
@@ -226,7 +250,20 @@ async fn pick_executables(
 #[tauri::command]
 async fn choose_executables(app: AppHandle) -> Result<Dashboard, String> {
     let paths = pick_executables(&app, None).await?;
-    register_games(app, paths, None, false).await
+    register_games(app, paths, None, Some(false)).await
+}
+
+/// Executáveis arrastados para a janela.
+#[tauri::command]
+async fn add_executables(app: AppHandle, paths: Vec<PathBuf>) -> Result<Dashboard, String> {
+    let paths = paths
+        .into_iter()
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
+        })
+        .collect();
+    register_games(app, paths, None, Some(false)).await
 }
 
 #[tauri::command]
@@ -266,6 +303,7 @@ async fn add_installed_game(
     app: AppHandle,
     id: String,
     configure_automation: Option<bool>,
+    options_only: Option<bool>,
 ) -> Result<Option<Dashboard>, String> {
     let game = {
         let state = app.state::<AppState>();
@@ -300,7 +338,7 @@ async fn add_installed_game(
         app,
         vec![path],
         Some(game.title),
-        configure_automation.unwrap_or(false),
+        (!options_only.unwrap_or(false)).then(|| configure_automation.unwrap_or(false)),
     )
     .await
     .map(Some)
@@ -726,7 +764,7 @@ fn quit(app: AppHandle) {
 
 fn drag_drop(window: WebviewWindow, paths: Vec<PathBuf>) {
     tauri::async_runtime::spawn(async move {
-        match register_games(window.app_handle().clone(), paths, None, false).await {
+        match register_games(window.app_handle().clone(), paths, None, Some(false)).await {
             Ok(_) => {
                 let _ = window.emit("ligagame-library", ());
             }
@@ -793,9 +831,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             dashboard,
             change,
             choose_executables,
+            add_executables,
             installed_games,
             add_installed_game,
             window_icon,
+            compat_available,
             game_cover,
             choose_cover,
             launch_game,
@@ -904,7 +944,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     engine.scan();
                     let dashboard = engine.dashboard();
+                    let preparing = engine.preparing();
                     let notices = engine.take_notices();
+                    let refusals = engine.take_refusals();
+                    let mismatches = engine.take_mismatches();
                     let english = engine.profile.language.as_deref() == Some("en");
                     let entries = dashboard.tray_entries();
                     publish(&state, dashboard);
@@ -914,6 +957,39 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     if tray_state != current {
                         if rebuild_tray(&handle, &entries, english).is_ok() {
                             tray_state = current;
+                        }
+                    }
+                    if !refusals.is_empty() {
+                        if let Some(owner) = handle
+                            .get_webview_window("main")
+                            .and_then(|window| window.hwnd().ok())
+                        {
+                            for game in refusals {
+                                let (title, message) = if english {
+                                    ("One more step needed", format!("{game} undoes fullscreen. Open Liga Borderless to fix it."))
+                                } else {
+                                    ("Falta um passo", format!("{game} desfaz a tela cheia. Abra o Liga Borderless para resolver."))
+                                };
+                                windows::notify(owner.0 as usize, title, &message);
+                            }
+                        }
+                    }
+                    if !mismatches.is_empty() {
+                        if let Some(owner) = handle
+                            .get_webview_window("main")
+                            .and_then(|window| window.hwnd().ok())
+                        {
+                            for (game, found) in mismatches {
+                                let size = format!("{}×{}", found.width, found.height);
+                                let monitor = format!("{}×{}", found.monitor_width, found.monitor_height);
+                                let (title, message) = match (english, found.exact) {
+                                    (true, true) => ("Wrong resolution", format!("{game} is at {size}. Change it to {monitor} in the game's video options.")),
+                                    (true, false) => ("Check the resolution", format!("{game} seems to be at {size}. Check that it is {monitor} in the game's video options.")),
+                                    (false, true) => ("Resolução incorreta", format!("{game} está em {size}. Mude para {monitor} nas opções de vídeo do jogo.")),
+                                    (false, false) => ("Confira a resolução", format!("{game} parece estar em {size}. Veja se está em {monitor} nas opções de vídeo do jogo.")),
+                                };
+                                windows::notify(owner.0 as usize, title, &message);
+                            }
                         }
                     }
                     if !notices.is_empty() {
@@ -932,7 +1008,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }
                     }
-                    std::thread::sleep(Duration::from_millis(1500));
+                    // Durante um ajuste, confere logo; parado, economiza.
+                    std::thread::sleep(Duration::from_millis(if preparing { 350 } else { 1500 }));
                 }
             });
 
@@ -1005,6 +1082,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn main() {
+    // Reaberto como administrador só para o Modo janela: faz a troca e sai, sem interface.
+    let arguments: Vec<_> = std::env::args_os().skip(1).collect();
+    if arguments.first().is_some_and(|first| first == compat::ELEVATED_ARGUMENT) {
+        std::process::exit(compat::run_elevated(&arguments[1..]));
+    }
     if let Err(error) = run() {
         use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
         let title: Vec<u16> = "Liga Borderless\0".encode_utf16().collect();
