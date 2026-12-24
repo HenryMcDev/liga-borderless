@@ -111,7 +111,7 @@ Exporte o perfil com capas para outro PC. Painel em português e inglês.
 | WebView2 | Já vem no Windows 11 e nas versões atuais do Windows 10 |
 | Espaço | Cerca de 16 MB |
 
-**Atualizar:** quando houver versão nova, o botão **Atualizar** aparece na barra do topo. Um clique baixa o instalador, fecha o app, atualiza e abre de novo. Quem tem a 0.1.0 precisa rodar o instalador novo manualmente uma vez.
+**Atualizar:** quando houver versão nova, o botão **Atualizar** aparece na barra do topo. Um clique baixa e abre o instalador; a atualização só começa quando você clica em **Atualizar** nele, e o app só reabre quando você clica em **Abrir o Liga Borderless**. Quem tem a 0.1.0 precisa rodar o instalador novo manualmente uma vez.
 
 **Desinstalar:** pelo **Configurações > Aplicativos** do Windows. O desinstalador remove o app, os atalhos, o registro, a inicialização automática, o cache e o modo compatibilidade que tiver sido instalado nos jogos. Os seus dados também saem, se você deixar a opção marcada.
 

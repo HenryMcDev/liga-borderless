@@ -51,6 +51,22 @@
       "Also open, not on the list",
     "Biblioteca":
       "Library",
+    "Ativados":
+      "Enabled",
+    "Desativados":
+      "Disabled",
+    "Solte para adicionar":
+      "Drop to add",
+    "Arquivo .exe do jogo":
+      "The game's .exe file",
+    "Este arquivo não é um jogo":
+      "This file isn't a game",
+    "Arraste um arquivo .exe":
+      "Drag an .exe file",
+    "Jogo adicionado!":
+      "Game added!",
+    "Jogos adicionados!":
+      "Games added!",
     "Buscar jogo":
       "Search games",
     "Fechar":
@@ -433,6 +449,7 @@
     "Depois": "Later",
     "Abrir página": "Open page",
     "Baixando a atualização…": "Downloading the update…",
+    "Instalador aberto. Clique em Atualizar nele para continuar.": "Installer opened. Click Update in it to continue.",
     "O download veio corrompido. Tente de novo.": "The download was corrupted. Try again.",
     "Não foi possível conferir o instalador. Baixe pela página de releases.": "Couldn't verify the installer. Download it from the releases page.",
     "Verificando…": "Checking…",

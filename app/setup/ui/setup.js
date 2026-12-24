@@ -267,12 +267,9 @@ async function start() {
   }
   if (info.packageError) {
     fail(info.packageError);
-  } else if (info.update) {
-    byId("opt-desktop").checked = info.desktop;
-    await install();
-    // Deu certo: reabre o app atualizado e fecha o instalador.
-    if (current === "done") await actions.finish();
   } else {
+    // Atualização aberta pelo app: mantém o atalho como está. Nada avança sem um clique.
+    if (info.update) byId("opt-desktop").checked = info.desktop;
     show(info.mode === "uninstall" ? "confirm" : "welcome");
   }
 }

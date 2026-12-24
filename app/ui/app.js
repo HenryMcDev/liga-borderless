@@ -753,25 +753,39 @@ function renderCollection() {
       cardElements.delete(id);
     }
   }
-  const groups = [byId("running"), byId("closed")];
+  const groups = [byId("running"), byId("enabled"), byId("disabled")];
   const grids = groups.map((section) => section.querySelector(".cards"));
-  const counts = [0, 0];
+  const counts = [0, 0, 0];
+  // Posições antes de redesenhar, para o card deslizar quando mudar de grupo.
+  const before = new Map([...cardElements.values()]
+    .filter((entry) => entry.node.isConnected)
+    .map((entry) => [entry, { grid: entry.node.parentElement, box: entry.node.getBoundingClientRect() }]));
+  const focused = document.activeElement;
   for (const row of visible) {
-    const group = row.item?.open ? 0 : 1;
-    const grid = grids[group];
-    const index = counts[group]++;
     let entry = cardElements.get(row.id);
     if (!entry) {
       entry = createCard();
       cardElements.set(row.id, entry);
     }
     updateCard(entry, row);
+    const state = entry.node.dataset.state;
+    const enabled = ["applied", "pending", "armed"].includes(state);
+    // "Falta um passo" não é apagado: está pedindo atenção.
+    entry.node.toggleAttribute("data-off", !enabled && state !== "stuck");
+    const group = row.item?.open ? 0 : enabled ? 1 : 2;
+    const grid = grids[group];
+    const index = counts[group]++;
     if (grid.children[index] !== entry.node) grid.insertBefore(entry.node, grid.children[index] ?? null);
   }
   groups.forEach((section, index) => {
     section.hidden = counts[index] === 0;
     text(section.querySelector(".group-count"), counts[index]);
   });
+  if ([...before].some(([entry, old]) => entry.node.isConnected && entry.node.parentElement !== old.grid)) {
+    slide(before);
+  }
+  // Mover o card tira o foco; devolve a quem estava.
+  if (focused !== document.activeElement && focused?.isConnected) focused.focus({ preventScroll: true });
   const borderless = [...retained].filter((id) => cardElements.get(id).button.checked).length;
   text(byId("active-count"), t("{0} sem bordas", borderless));
   const live = visible.filter((row) => row.item?.open && row.item.applied).length;
@@ -787,6 +801,20 @@ function renderCollection() {
       : catalogueStatus === "loading" ? t("Buscando jogos instalados…")
       : catalogueStatus === "error" ? catalogueError
       : t("Abra um jogo ou use Adicionar jogo para localizar seu executável."));
+  }
+}
+
+function slide(before) {
+  if (matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  for (const [entry, old] of before) {
+    if (!entry.node.isConnected) continue;
+    const box = entry.node.getBoundingClientRect();
+    const x = old.box.left - box.left;
+    const y = old.box.top - box.top;
+    if (x || y) {
+      entry.node.animate([{ translate: `${x}px ${y}px` }, { translate: "0 0" }],
+        { duration: 320, easing: "cubic-bezier(.16,1,.3,1)" });
+    }
   }
 }
 
@@ -926,16 +954,18 @@ async function checkUpdate() {
   }
 }
 
-// O instalador fecha o app sozinho; os botões ficam travados até lá.
+// O instalador espera o clique do usuário; se ele for fechado, dá para abrir de novo.
 async function installUpdate() {
   const buttons = [byId("update-now"), byId("download-update")];
   buttons.forEach((button) => { button.disabled = true; });
   notify(t("Baixando a atualização…"));
   try {
     await invoke("install_update");
+    notify(t("Instalador aberto. Clique em Atualizar nele para continuar."));
   } catch (error) {
     notify(String(error), true);
     byId("update-releases").hidden = false;
+  } finally {
     buttons.forEach((button) => { button.disabled = false; });
   }
 }
@@ -1002,13 +1032,62 @@ const selectSort = picker("sort", (value) => {
 let sortOrder = selectSort(localStorage.getItem("ligagame.libraryOrder"));
 byId("scan").addEventListener("click", () => void scanInstalled(true));
 byId("browse").addEventListener("click", () => void request("choose_executables"));
-void listen("tauri://drag-enter", () => byId("drop").classList.add("over"));
-void listen("tauri://drag-leave", () => byId("drop").classList.remove("over"));
-void listen("tauri://drag-drop", (event) => {
-  byId("drop").classList.remove("over");
-  const paths = (event.payload.paths ?? []).filter((path) => /\.exe$/i.test(path));
-  if (paths.length) void request("add_executables", { paths }, t("Jogo adicionado."));
+// Arrastar e soltar: a janela inteira recebe o arquivo, e a camada mostra o que vai acontecer.
+let dropTimer;
+const executables = (paths) => (paths ?? []).filter((path) => /\.exe$/i.test(path));
+function showDrop(state, title, hint) {
+  clearTimeout(dropTimer);
+  byId("drop-zone").dataset.state = state;
+  text(byId("drop-title"), title);
+  text(byId("drop-hint"), hint);
+  byId("drop-overlay").classList.add("show");
+}
+function hideDrop(delay = 0) {
+  clearTimeout(dropTimer);
+  dropTimer = setTimeout(() => byId("drop-overlay").classList.remove("show"), delay);
+}
+const refuseDrop = () => showDrop("bad", t("Este arquivo não é um jogo"), t("Arraste um arquivo .exe"));
+
+async function addDropped(paths) {
+  const next = await request("add_executables", { paths });
+  if (!next) return hideDrop();
+  const names = paths.map((path) => path.split(/[\\/]/).pop().replace(/\.exe$/i, ""));
+  showDrop("done", paths.length === 1 ? t("Jogo adicionado!") : t("Jogos adicionados!"), names.join(", "));
+  hideDrop(1100);
+  setTimeout(() => {
+    openPanel(null);
+    byId("search").value = "";
+    render();
+    const added = new Set(paths.map(normalizePath));
+    const cards = [...cardElements.values()].filter((entry) => added.has(normalizePath(entry.row.item?.path)));
+    cards[0]?.node.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    for (const { node } of cards) {
+      node.classList.add("dropped");
+      setTimeout(() => node.classList.remove("dropped"), 2400);
+    }
+  }, 1100);
+}
+
+void listen("tauri://drag-enter", (event) => {
+  const paths = event.payload.paths ?? [];
+  if (!paths.length) return;
+  const popover = byId("card-dialog");
+  if (popover.open && !popover.classList.contains("asking")) popover.close();
+  if (executables(paths).length) showDrop("wait", t("Solte para adicionar"), t("Arquivo .exe do jogo"));
+  else refuseDrop();
 });
+void listen("tauri://drag-leave", () => hideDrop());
+void listen("tauri://drag-drop", (event) => {
+  const dropped = event.payload.paths ?? [];
+  const paths = executables(dropped);
+  if (paths.length) void addDropped(paths);
+  else if (dropped.length) {
+    refuseDrop();
+    hideDrop(1600);
+  } else hideDrop();
+});
+// Capas e ícones não são arrastáveis: só arquivos vindos de fora.
+document.addEventListener("dragstart", (event) => event.preventDefault());
 byId("quit").addEventListener("click", () => void request("quit"));
 byId("ask-standard").addEventListener("change", updateAsk);
 byId("ask-compat").addEventListener("change", updateAsk);
@@ -1195,7 +1274,6 @@ byId("grid-remove").addEventListener("click", () => void saveGridKey(""));
 document.addEventListener("visibilitychange", () => void refresh());
 void listen("ligagame-error", (event) => notify(event.payload, true));
 void listen("ligagame-update", () => void refresh());
-void listen("ligagame-library", () => { byId("search").value = ""; void refresh(); });
 void refresh();
 void scanInstalled();
 setInterval(refresh, 1500);

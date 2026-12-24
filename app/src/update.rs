@@ -73,7 +73,8 @@ fn sha256(bytes: &[u8]) -> io::Result<String> {
     Ok(hash.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-/// Baixa o instalador para a pasta temporária e o abre. Quem fecha o app é o instalador.
+/// Baixa o instalador para a pasta temporária e o abre. Quem fecha o app é o instalador,
+/// depois que o usuário clica em Atualizar nele.
 pub fn install(release: &Release) -> io::Result<()> {
     let (status, bytes) = crate::online::get(&release.url, &[], MAX_INSTALLER)?;
     if status != 200 {

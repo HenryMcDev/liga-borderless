@@ -50,8 +50,12 @@
           <span class="suggest-label">Também abertos, fora da lista:</span>
           <ul id="suggestion-list"></ul>
         </section>
-        <section class="game-group" id="closed" aria-labelledby="closed-title" hidden>
-          <h2 id="closed-title">Biblioteca <span class="group-count"></span></h2>
+        <section class="game-group" id="enabled" aria-labelledby="enabled-title" hidden>
+          <h2 id="enabled-title"><span class="group-dot" aria-hidden="true"></span>Ativados <span class="group-count"></span></h2>
+          <div class="cards"></div>
+        </section>
+        <section class="game-group" id="disabled" aria-labelledby="disabled-title" hidden>
+          <h2 id="disabled-title"><span class="group-dot" aria-hidden="true"></span>Desativados <span class="group-count"></span></h2>
           <div class="cards"></div>
         </section>
         <p class="empty" id="empty" hidden></p>
@@ -59,6 +63,18 @@
     </main>
     <footer><span id="game-count"></span><span id="active-count"></span><span id="shortcut"></span></footer>
     <output id="message" role="status"></output>
+    <div class="drop-overlay" id="drop-overlay" aria-live="polite">
+      <div class="drop-zone" id="drop-zone">
+        <svg class="drop-border" aria-hidden="true"><rect x="1" y="1" rx="18"/></svg>
+        <div class="drop-icon" aria-hidden="true">
+          <svg class="for-wait" viewBox="0 0 24 24"><path class="drop-arrow" d="M12 3v11m-4.5-4.5L12 14l4.5-4.5"/><path d="M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/></svg>
+          <svg class="for-done" viewBox="0 0 24 24"><path class="drop-tick" d="m4 12.5 5 5L20 6.5"/></svg>
+          <svg class="for-bad" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg>
+        </div>
+        <strong id="drop-title"></strong>
+        <small id="drop-hint"></small>
+      </div>
+    </div>
     <div class="shade" id="shade" hidden></div>
     <aside class="flyout settings" id="settings" aria-label="Configurações" hidden>
       <header class="panel-head"><h2>Configurações</h2><button type="button" class="icon-button" data-close-panel aria-label="Fechar" title="Fechar"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button></header>

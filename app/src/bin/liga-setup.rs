@@ -348,7 +348,7 @@ struct Progress {
 
 struct Setup {
     mode: Mode,
-    /// Aberto pelo próprio app (`--update`): instala direto, sem perguntar nada.
+    /// Aberto pelo próprio app (`--update`): mantém os atalhos, mas espera o clique do usuário.
     update: bool,
     directory: Mutex<PathBuf>,
     progress: Mutex<Progress>,

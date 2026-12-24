@@ -24,7 +24,7 @@ use std::{
 use tauri::{
     menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Emitter, Manager, RunEvent, State, WebviewWindow, WindowEvent,
+    AppHandle, Emitter, Manager, RunEvent, State, WindowEvent,
 };
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutEvent, ShortcutState};
@@ -762,17 +762,6 @@ fn quit(app: AppHandle) {
     request_exit(app);
 }
 
-fn drag_drop(window: WebviewWindow, paths: Vec<PathBuf>) {
-    tauri::async_runtime::spawn(async move {
-        match register_games(window.app_handle().clone(), paths, None, Some(false)).await {
-            Ok(_) => {
-                let _ = window.emit("ligagame-library", ());
-            }
-            Err(error) => display_error(window.app_handle(), error),
-        }
-    });
-}
-
 struct Instance(windows_sys::Win32::Foundation::HANDLE);
 
 impl Instance {
@@ -1059,13 +1048,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     let _ = window.hide();
                 } else {
                     request_exit(window.app_handle().clone());
-                }
-            }
-        })
-        .on_webview_event(|webview, event| {
-            if let tauri::WebviewEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
-                if let Some(window) = webview.app_handle().get_webview_window("main") {
-                    drag_drop(window, paths.clone());
                 }
             }
         })
