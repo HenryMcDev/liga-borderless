@@ -249,7 +249,20 @@ footer { display: flex; gap: 14px; padding: 5px 12px; background: var(--sidebar)
 .drop-zone { position: relative; display: grid; place-content: center; justify-items: center; gap: 8px; width: min(380px, 86vw); min-height: 240px; padding: 20px; border-radius: 18px; background: var(--popover); box-shadow: 0 18px 44px var(--shadow); text-align: center; scale: .9; transition: scale .3s cubic-bezier(.2,.9,.3,1.5), background .2s; }
 .drop-overlay.show .drop-zone { scale: 1; }
 .drop-zone strong { font-size: 17px; color: var(--text-strong); }
-.drop-zone small { max-width: 320px; overflow-wrap: anywhere; color: var(--muted); font-size: 12px; }
+.drop-game { display: flex; align-items: center; justify-content: center; gap: 7px; }
+.drop-game img { width: 22px; height: 22px; flex: none; border-radius: 4px; object-fit: cover; }
+.drop-zone small { max-width: 290px; overflow-wrap: anywhere; color: var(--text); font-size: 13px; font-weight: 600; }
+/* Capa que acompanha o cursor enquanto o arquivo está sobre a janela. */
+.drag-ghost { position: fixed; z-index: 1; width: 96px; aspect-ratio: 2/3; translate: -50% -72%; display: grid; place-items: center; overflow: hidden; border: 1px solid var(--popover-border); border-radius: 6px; background: var(--poster) url("art/cover-default.jpg") center/cover; box-shadow: 0 14px 30px #000b; rotate: -3deg; animation: lift .18s ease-out; }
+@keyframes lift { from { scale: .6; opacity: 0; } }
+.drag-ghost img { width: 100%; height: 100%; object-fit: cover; }
+.drag-ghost.icon-only img { width: 56px; height: 56px; object-fit: contain; }
+.drag-ghost span { position: absolute; inset: auto 0 0; padding: 3px 5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; background: #000c; color: #fff; font-size: 10px; font-weight: 650; text-align: center; }
+/* Já está na biblioteca: caixa vermelha, sem o convite para soltar. */
+.drop-zone[data-state="exists"] { background: var(--red-soft); }
+.drop-zone[data-state="exists"] .drop-icon::before, .drop-zone[data-state="exists"] .drop-icon::after { display: none; }
+.drop-zone[data-state="exists"] .drop-icon svg { color: var(--yellow); }
+.drop-zone[data-state="exists"] .for-exists { display: block; }
 .drop-border { position: absolute; inset: 0; width: 100%; height: 100%; }
 .drop-border rect { width: calc(100% - 2px); height: calc(100% - 2px); fill: none; stroke: var(--red); stroke-width: 2; stroke-dasharray: 10 8; }
 .drop-overlay.show .drop-border rect { animation: march .6s linear infinite; }

@@ -60,6 +60,8 @@ const FIRST_RETRY: Duration = Duration::from_millis(700);
 const STABLE: Duration = Duration::from_secs(5);
 /// Uma tentativa e, se preciso, um segundo método; depois o app para de insistir.
 const MAX_ATTEMPTS: u8 = 2;
+/// Tempo para o jogo trocar de modo depois do Alt+Enter; repetir antes disso desfaria.
+const TOGGLE_WAIT: Duration = Duration::from_secs(3);
 
 #[derive(Clone)]
 pub struct Window {
@@ -155,6 +157,48 @@ pub struct Snapshot {
     confirmed_since: Option<Instant>,
     /// O jogo desfez todos os ajustes: continuar só faria a janela piscar.
     pub gave_up: bool,
+    /// Jogo feito em Unity, que tem a própria tela cheia sem bordas no Alt+Enter.
+    unity: bool,
+    /// Quantas vezes o Alt+Enter foi enviado, e quando foi a última.
+    toggles: u8,
+    toggled_at: Option<Instant>,
+    /// O jogo recusou o ajuste de fora: agora quem muda o modo é ele, pelo Alt+Enter.
+    use_toggle: bool,
+}
+
+/// Envia Alt+Enter para a janela em foco. Com Ctrl, Shift ou Windows seguros (o atalho do
+/// app, por exemplo) a combinação seria outra, então espera soltar.
+fn press_alt_enter() -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, MapVirtualKeyW, SendInput, INPUT, INPUT_KEYBOARD, KEYBDINPUT,
+        KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, VK_CONTROL, VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN,
+        VK_SHIFT,
+    };
+    let held = [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN]
+        .iter()
+        .any(|&key| unsafe { GetAsyncKeyState(i32::from(key)) } < 0);
+    if held {
+        return false;
+    }
+    let key = |code: u16, flags: u32| {
+        let mut input: INPUT = unsafe { std::mem::zeroed() };
+        input.r#type = INPUT_KEYBOARD;
+        input.Anonymous.ki = KEYBDINPUT {
+            wVk: code,
+            wScan: unsafe { MapVirtualKeyW(u32::from(code), MAPVK_VK_TO_VSC) } as u16,
+            dwFlags: flags,
+            time: 0,
+            dwExtraInfo: 0,
+        };
+        input
+    };
+    let keys = [
+        key(VK_MENU, 0),
+        key(VK_RETURN, 0),
+        key(VK_RETURN, KEYEVENTF_KEYUP),
+        key(VK_MENU, KEYEVENTF_KEYUP),
+    ];
+    unsafe { SendInput(keys.len() as u32, keys.as_ptr(), size_of::<INPUT>() as i32) == keys.len() as u32 }
 }
 
 impl Snapshot {
@@ -263,6 +307,29 @@ impl Snapshot {
                 }
             }
         }
+        // Unity recoloca a moldura quando outro programa a tira, mas tem a própria tela cheia
+        // sem bordas: pede a ele, com o jogo em foco, em vez de desistir.
+        if self.unity
+            && self.preset == 0
+            && (self.use_toggle || self.attempts >= MAX_ATTEMPTS || (self.resized && frame_changed))
+        {
+            self.use_toggle = true;
+            self.refresh_frame = false;
+            let waiting = self.toggled_at.is_some_and(|at| at.elapsed() < TOGGLE_WAIT);
+            if !frame_changed || waiting {
+                return Ok(false);
+            }
+            if self.toggles >= MAX_ATTEMPTS {
+                self.gave_up = true;
+                return Ok(false);
+            }
+            if !focused || !press_alt_enter() {
+                return Ok(false);
+            }
+            self.toggles += 1;
+            self.toggled_at = Some(Instant::now());
+            return Ok(true);
+        }
         // A moldura voltou depois de um ajuste: o jogo recria a janela e insistir só pisca.
         if self.attempts >= MAX_ATTEMPTS || (self.resized && frame_changed) {
             self.gave_up = true;
@@ -337,6 +404,11 @@ impl Snapshot {
         }
         let _dpi = DpiScope::physical();
         let hwnd = self.window.hwnd();
+        // Sem bordas pelo próprio jogo: recolocar a moldura por fora brigaria com ele. Para
+        // voltar à janela, é o Alt+Enter do jogo.
+        if self.toggles > 0 && style(hwnd, GWL_STYLE)? & FRAME == 0 {
+            return Ok(());
+        }
         ensure_responsive(hwnd)?;
         // Manter o bit de maximizada deixa o SetWindowPlacement desfazer a maximização de
         // verdade; apagá-lo aqui deixaria a janela do tamanho do monitor.
@@ -489,6 +561,13 @@ pub fn apply(window: &Window, layout: &Placement, activate: bool) -> io::Result<
         used_maximize: false,
         confirmed_since: None,
         gave_up: false,
+        unity: window
+            .path
+            .as_deref()
+            .is_some_and(|path| Path::new(path).with_file_name("UnityPlayer.dll").is_file()),
+        toggles: 0,
+        toggled_at: None,
+        use_toggle: false,
     };
     if window.minimized() {
         return Ok(snapshot);
@@ -749,61 +828,43 @@ pub fn launch(target: &str, directory: Option<&Path>) -> io::Result<()> {
     }
 }
 
-/// Mostra um aviso do Windows. Usa um ícone de notificação temporário ligado à janela
-/// do painel; o aviso some sozinho e o ícone é removido depois de alguns segundos.
-pub fn notify(owner: usize, title: &str, message: &str) {
-    use windows_sys::Win32::{
-        System::LibraryLoader::GetModuleHandleW,
-        UI::Shell::{
-            Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
-            NIM_MODIFY, NOTIFYICONDATAW,
-        },
+/// Janela do ícone da bandeja, onde os avisos aparecem.
+static TRAY_WINDOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub fn set_tray_window(window: usize) {
+    TRAY_WINDOW.store(window, std::sync::atomic::Ordering::Release);
+}
+
+/// Mostra um aviso do Windows no próprio ícone da bandeja. Criar um ícone só para o aviso
+/// deixava o app duplicado perto do relógio por alguns segundos.
+pub fn notify(title: &str, message: &str) {
+    use windows_sys::Win32::UI::Shell::{
+        Shell_NotifyIconW, NIF_INFO, NIIF_INFO, NIM_MODIFY, NOTIFYICONDATAW,
     };
     fn copy(target: &mut [u16], value: &str) {
         let units: Vec<u16> = value.encode_utf16().take(target.len() - 1).collect();
         target[..units.len()].copy_from_slice(&units);
         target[units.len()] = 0;
     }
-    let mut data: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
-    data.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
-    data.hWnd = owner as HWND;
-    data.uID = 0x4c42;
-    data.uFlags = NIF_ICON | NIF_TIP | NIF_INFO;
-    data.dwInfoFlags = NIIF_INFO;
-    data.hIcon = unsafe {
-        let module = GetModuleHandleW(std::ptr::null());
-        // O tauri-build embute o ícone do aplicativo com o identificador 32512.
-        let icon = LoadImageW(
-            module,
-            32512usize as *const u16,
-            IMAGE_ICON,
-            0,
-            0,
-            LR_DEFAULTSIZE,
-        );
-        if icon.is_null() {
-            LoadIconW(null_mut(), IDI_APPLICATION)
-        } else {
-            icon
-        }
-    };
-    copy(&mut data.szTip, "Liga Borderless");
-    copy(&mut data.szInfoTitle, title);
-    copy(&mut data.szInfo, message);
-    // Um aviso anterior ainda pode estar com o ícone ativo; nesse caso, só troca o texto.
-    if unsafe { Shell_NotifyIconW(NIM_ADD, &data) } == 0
-        && unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) } == 0
-    {
+    let window = TRAY_WINDOW.load(std::sync::atomic::Ordering::Acquire);
+    if window == 0 {
         return;
     }
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_secs(8));
-        let mut data: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
-        data.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
-        data.hWnd = owner as HWND;
-        data.uID = 0x4c42;
-        unsafe { Shell_NotifyIconW(NIM_DELETE, &data) };
-    });
+    let mut data: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+    data.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+    data.hWnd = window as HWND;
+    data.uFlags = NIF_INFO;
+    data.dwInfoFlags = NIIF_INFO;
+    copy(&mut data.szInfoTitle, title);
+    copy(&mut data.szInfo, message);
+    // A janela é só do ícone, mas o número dele é interno da biblioteca: o Windows recusa
+    // os que não existem.
+    for id in 1..=32 {
+        data.uID = id;
+        if unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) } != 0 {
+            break;
+        }
+    }
 }
 
 fn process_path(pid: u32) -> Option<String> {
@@ -884,7 +945,13 @@ unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> BOOL {
     }
     let scan = &mut *(data as *mut Scan);
     let (key, path) = scan.identities.entry(pid).or_insert_with(|| {
-        let path = process_path(pid);
+        let path = process_path(pid).map(|path| {
+            if path.to_lowercase().contains(r"\windowsapps\") {
+                crate::installed::real_path(Path::new(&path)).to_string_lossy().into_owned()
+            } else {
+                path
+            }
+        });
         let key = path
             .as_deref()
             .and_then(|path| Path::new(path).file_stem())
@@ -893,15 +960,33 @@ unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> BOOL {
             .unwrap_or_else(|| format!("PID {pid}"));
         (key, path)
     });
-    scan.windows.push(Window {
+    let mut window = Window {
         handle: hwnd as usize,
         pid,
         thread,
         title: String::from_utf16_lossy(&title[..length as usize]),
         key: key.clone(),
         path: path.clone(),
-    });
+    };
+    if is_minecraft_java(&window.key, &window.title) {
+        // Cada versão usa um Java diferente e muda o título; o jogo é sempre o mesmo.
+        let executable = crate::installed::minecraft_java();
+        window.key = executable
+            .and_then(Path::file_stem)
+            .map_or_else(|| "MinecraftJava".into(), |stem| stem.to_string_lossy().into_owned());
+        window.path = executable.map(|path| path.to_string_lossy().into_owned());
+        window.title = "Minecraft: Java Edition".into();
+    }
+    scan.windows.push(window);
     1
+}
+
+/// A janela do jogo é do Java e se chama "Minecraft 1.21", "Minecraft* Forge 1.20" etc.
+fn is_minecraft_java(key: &str, title: &str) -> bool {
+    (key.eq_ignore_ascii_case("javaw") || key.eq_ignore_ascii_case("java"))
+        && title.starts_with("Minecraft")
+        && !title.contains("Launcher")
+        && !title.to_lowercase().contains("server")
 }
 
 pub fn find() -> io::Result<Vec<Window>> {
@@ -915,16 +1000,24 @@ pub fn find() -> io::Result<Vec<Window>> {
 }
 
 pub fn executable_icon(path: &str) -> Option<String> {
+    icon_png(path, 32)
+}
+
+/// Ícone grande, para a prévia de um jogo arrastado sem capa.
+pub fn large_icon(path: &str) -> Option<String> {
+    icon_png(path, 128)
+}
+
+fn icon_png(path: &str, side: i32) -> Option<String> {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use windows_sys::Win32::{
         Graphics::Gdi::{
             CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, SelectObject,
             BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
         },
-        UI::Shell::ExtractIconExW,
+        UI::Shell::SHDefExtractIconW,
     };
 
-    const SIDE: i32 = 32;
     if !Path::new(path)
         .extension()
         .is_some_and(|value| value.eq_ignore_ascii_case("exe"))
@@ -932,10 +1025,10 @@ pub fn executable_icon(path: &str) -> Option<String> {
         return None;
     }
     let path: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
-    let mut pixels = [0u8; (SIDE * SIDE * 4) as usize];
+    let mut pixels = vec![0u8; (side * side * 4) as usize];
     unsafe {
         let mut icon = null_mut();
-        ExtractIconExW(path.as_ptr(), 0, &mut icon, null_mut(), 1);
+        SHDefExtractIconW(path.as_ptr(), 0, 0, &mut icon, null_mut(), side as u32);
         if icon.is_null() {
             return None;
         }
@@ -946,8 +1039,8 @@ pub fn executable_icon(path: &str) -> Option<String> {
         }
         let mut info: BITMAPINFO = std::mem::zeroed();
         info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
-        info.bmiHeader.biWidth = SIDE;
-        info.bmiHeader.biHeight = -SIDE;
+        info.bmiHeader.biWidth = side;
+        info.bmiHeader.biHeight = -side;
         info.bmiHeader.biPlanes = 1;
         info.bmiHeader.biBitCount = 32;
         info.bmiHeader.biCompression = BI_RGB;
@@ -958,7 +1051,7 @@ pub fn executable_icon(path: &str) -> Option<String> {
             let old = SelectObject(dc, bitmap);
             if !old.is_null() {
                 std::ptr::write_bytes(bits.cast::<u8>(), 0, pixels.len());
-                drawn = DrawIconEx(dc, 0, 0, icon, SIDE, SIDE, 0, null_mut(), DI_NORMAL) != 0;
+                drawn = DrawIconEx(dc, 0, 0, icon, side, side, 0, null_mut(), DI_NORMAL) != 0;
                 if drawn {
                     GdiFlush();
                     std::ptr::copy_nonoverlapping(
@@ -995,7 +1088,7 @@ pub fn executable_icon(path: &str) -> Option<String> {
     }
     let mut output = Vec::new();
     {
-        let mut encoder = png::Encoder::new(&mut output, SIDE as u32, SIDE as u32);
+        let mut encoder = png::Encoder::new(&mut output, side as u32, side as u32);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
         encoder
@@ -1415,5 +1508,18 @@ mod tests {
         scan.join().unwrap();
         assert_eq!(readiness.unwrap_err().kind(), io::ErrorKind::WouldBlock);
         assert!(!windows.unwrap().iter().any(|item| item.handle == handle));
+    }
+}
+
+#[cfg(test)]
+mod minecraft_tests {
+    #[test]
+    fn recognizes_any_minecraft_java_version() {
+        for title in ["Minecraft 26.4.1", "Minecraft* 1.20.4 - Singleplayer", "Minecraft Forge* 1.8.9"] {
+            assert!(super::is_minecraft_java("javaw", title), "{title}");
+        }
+        assert!(!super::is_minecraft_java("javaw", "Minecraft server"));
+        assert!(!super::is_minecraft_java("javaw", "IntelliJ IDEA"));
+        assert!(!super::is_minecraft_java("Minecraft", "Minecraft Launcher"));
     }
 }

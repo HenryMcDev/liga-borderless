@@ -1032,54 +1032,167 @@ const selectSort = picker("sort", (value) => {
 let sortOrder = selectSort(localStorage.getItem("ligagame.libraryOrder"));
 byId("scan").addEventListener("click", () => void scanInstalled(true));
 byId("browse").addEventListener("click", () => void request("choose_executables"));
-// Arrastar e soltar: a janela inteira recebe o arquivo, e a camada mostra o que vai acontecer.
+// Arrastar e soltar: a janela inteira recebe o jogo ou o atalho. A capa acompanha o cursor
+// e a caixa diz o que vai acontecer antes de soltar.
 let dropTimer;
-const executables = (paths) => (paths ?? []).filter((path) => /\.exe$/i.test(path));
-function showDrop(state, title, hint) {
+let dragToken = 0;
+let dragLookup = null;
+const droppable = (paths) => (paths ?? []).filter((path) => /\.(exe|lnk|url)$/i.test(path));
+function inspectDrop(paths) {
+  const key = paths.join("|");
+  if (dragLookup?.key !== key) {
+    dragLookup = { key, items: invoke("inspect_drop", { paths }).catch(() => []) };
+  }
+  return dragLookup.items;
+}
+function showDrop(state, title, hint, art) {
   clearTimeout(dropTimer);
   byId("drop-zone").dataset.state = state;
   text(byId("drop-title"), title);
   text(byId("drop-hint"), hint);
+  byId("drop-thumb").hidden = !art;
+  if (art) byId("drop-thumb").src = art;
   byId("drop-overlay").classList.add("show");
 }
 function hideDrop(delay = 0) {
   clearTimeout(dropTimer);
-  dropTimer = setTimeout(() => byId("drop-overlay").classList.remove("show"), delay);
+  dropTimer = setTimeout(() => {
+    byId("drop-overlay").classList.remove("show");
+    byId("drag-ghost").hidden = true;
+  }, delay);
 }
-const refuseDrop = () => showDrop("bad", t("Este arquivo não é um jogo"), t("Arraste um arquivo .exe"));
+const refuseDrop = () => showDrop("bad", t("Não encontrei um jogo neste arquivo"), t("Arraste um .exe ou o atalho do jogo"));
+
+function droppedRow(item) {
+  const path = normalizePath(item.path);
+  return gameRows().find((row) => item.gameId
+    ? row.id === item.gameId || row.game?.id === item.gameId
+    : normalizePath(row.item?.path) === path);
+}
+const isHidden = (item) => Boolean(item.hiddenId) || dashboard.hiddenInstalled.includes(item.gameId);
+// A capa que o card já mostra vale mais que a do arquivo.
+function artOf(item) {
+  const card = cardElements.get(droppedRow(item)?.id)?.node;
+  const cover = card?.querySelector(".poster.has-cover .game-cover");
+  return cover ? { src: cover.src, cover: true } : { src: item.art, cover: item.cover };
+}
+
+// Onde o cursor está, em pixels da tela; a página usa pixels CSS.
+function moveGhost(position) {
+  if (!position) return;
+  const ghost = byId("drag-ghost");
+  ghost.style.left = `${position.x / devicePixelRatio}px`;
+  ghost.style.top = `${position.y / devicePixelRatio}px`;
+}
+function fillGhost(item, count) {
+  const { src, cover } = artOf(item);
+  const ghost = byId("drag-ghost");
+  ghost.classList.toggle("icon-only", !cover);
+  byId("ghost-art").hidden = !src;
+  if (src) byId("ghost-art").src = src;
+  text(byId("ghost-name"), count > 1 ? `${item.title} +${count - 1}` : item.title);
+  ghost.hidden = false;
+}
+
+async function previewDrop(paths) {
+  const token = ++dragToken;
+  byId("drag-ghost").hidden = true;
+  showDrop("wait", t("Solte para adicionar"), "");
+  const items = await inspectDrop(paths);
+  if (token !== dragToken) return;
+  if (!items.length) return refuseDrop();
+  const item = items[0];
+  const exists = items.every((entry) => droppedRow(entry) && !isHidden(entry));
+  showDrop(exists ? "exists" : "wait", exists ? t("Já está na biblioteca") : t("Solte para adicionar"),
+    item.title, item.art);
+  fillGhost(item, items.length);
+  // Jogo novo sem capa local: tenta a capa online, se estiver ligada.
+  if (!artOf(item).cover && item.path && dashboard.onlineCovers) {
+    const src = await invoke("online_cover", { key: normalizePath(item.path), title: item.title }).catch(() => null);
+    if (src && token === dragToken) {
+      Object.assign(item, { art: src, cover: true });
+      fillGhost(item, items.length);
+    }
+  }
+}
+
+function revealCards(items) {
+  openPanel(null);
+  byId("search").value = "";
+  render();
+  const cards = items.map((item) => cardElements.get(droppedRow(item)?.id)).filter(Boolean);
+  cards[0]?.node.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  for (const { node } of cards) {
+    node.classList.add("dropped");
+    setTimeout(() => node.classList.remove("dropped"), 2400);
+  }
+}
 
 async function addDropped(paths) {
-  const next = await request("add_executables", { paths });
-  if (!next) return hideDrop();
-  const names = paths.map((path) => path.split(/[\\/]/).pop().replace(/\.exe$/i, ""));
-  showDrop("done", paths.length === 1 ? t("Jogo adicionado!") : t("Jogos adicionados!"), names.join(", "));
-  hideDrop(1100);
-  setTimeout(() => {
-    openPanel(null);
-    byId("search").value = "";
-    render();
-    const added = new Set(paths.map(normalizePath));
-    const cards = [...cardElements.values()].filter((entry) => added.has(normalizePath(entry.row.item?.path)));
-    cards[0]?.node.scrollIntoView({ block: "nearest", behavior: "smooth" });
-    for (const { node } of cards) {
-      node.classList.add("dropped");
-      setTimeout(() => node.classList.remove("dropped"), 2400);
+  const token = ++dragToken;
+  const items = await inspectDrop(paths);
+  dragLookup = null;
+  if (!items.length) {
+    refuseDrop();
+    return hideDrop(1600);
+  }
+  // Um jogo de loja que ainda não apareceu na lista: atualiza o catálogo.
+  if (items.some((item) => item.gameId && !droppedRow(item) && !isHidden(item))) {
+    installed = await invoke("installed_games", { refresh: false }).catch(() => installed);
+  }
+  const added = [];
+  const existing = [];
+  const steps = [];
+  for (const item of items) {
+    if (isHidden(item)) {
+      if (item.hiddenId) steps.push(changeStep({ type: "hide", id: item.hiddenId, value: false }));
+      if (dashboard.hiddenInstalled.includes(item.gameId)) {
+        steps.push(changeStep({ type: "hideInstalled", id: item.gameId, value: false }));
+      }
+      added.push(item);
+    } else if (droppedRow(item)) {
+      existing.push(item);
+    } else {
+      // Sem ligar nada: a pessoa ativa quando quiser.
+      if (!item.gameId) steps.push(["add_dropped", { path: item.path, title: item.title }]);
+      added.push(item);
     }
-  }, 1100);
+  }
+  if (steps.length && !await sequence(steps)) return hideDrop();
+  if (token !== dragToken) return;
+  byId("drag-ghost").hidden = true;
+  const names = (list) => list.map((item) => item.title).join(", ");
+  // Nada novo: o aviso já apareceu durante o arraste, então some ao soltar.
+  if (!added.length) {
+    byId("drop-overlay").classList.remove("show");
+    return revealCards(existing);
+  }
+  showDrop("done", added.length === 1 ? t("Jogo adicionado!") : t("Jogos adicionados!"),
+    names(added), artOf(added[0]).src);
+  if (existing.length) notify(t("Já estava na biblioteca: {0}", names(existing)));
+  hideDrop(1400);
+  setTimeout(() => revealCards([...added, ...existing]), 1400);
 }
 
 void listen("tauri://drag-enter", (event) => {
-  const paths = event.payload.paths ?? [];
-  if (!paths.length) return;
+  const dropped = event.payload.paths ?? [];
+  if (!dropped.length) return;
   const popover = byId("card-dialog");
   if (popover.open && !popover.classList.contains("asking")) popover.close();
-  if (executables(paths).length) showDrop("wait", t("Solte para adicionar"), t("Arquivo .exe do jogo"));
+  moveGhost(event.payload.position);
+  const paths = droppable(dropped);
+  if (paths.length) void previewDrop(paths);
   else refuseDrop();
 });
-void listen("tauri://drag-leave", () => hideDrop());
+void listen("tauri://drag-over", (event) => moveGhost(event.payload.position));
+void listen("tauri://drag-leave", () => {
+  dragToken += 1;
+  dragLookup = null;
+  hideDrop();
+});
 void listen("tauri://drag-drop", (event) => {
   const dropped = event.payload.paths ?? [];
-  const paths = executables(dropped);
+  const paths = droppable(dropped);
   if (paths.length) void addDropped(paths);
   else if (dropped.length) {
     refuseDrop();

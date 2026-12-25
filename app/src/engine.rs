@@ -324,6 +324,7 @@ impl Engine {
                 || PROGRAMS.contains(&key.as_str())
                 || SHELL.contains(&key.as_str())
                 || key.contains("launcher")
+                || crate::installed::is_launcher_path(path)
                 || !seen.insert(window_path(path))
             {
                 continue;
@@ -670,6 +671,9 @@ impl Engine {
     }
 
     fn is_game_window(&self, window: &Window) -> bool {
+        if window.path.as_deref().is_some_and(crate::installed::is_launcher_path) {
+            return false;
+        }
         let profile = self
             .game_index(window)
             .map(|index| &self.profile.games[index]);
@@ -700,6 +704,21 @@ impl Engine {
                 .iter()
                 .any(|directory| path.starts_with(directory))
         })
+    }
+
+    /// Identificador de um jogo oculto com este executável, para um arquivo arrastado.
+    pub fn hidden_game(&self, executable: &std::path::Path) -> Option<String> {
+        let window = Window {
+            handle: 0,
+            pid: 0,
+            thread: 0,
+            title: String::new(),
+            key: executable.file_stem()?.to_str()?.into(),
+            path: Some(executable.to_string_lossy().into_owned()),
+        };
+        self.game_index(&window)
+            .filter(|&index| self.profile.games[index].hidden)
+            .map(|index| format!("g:{index}"))
     }
 
     fn ensure_game(&mut self, window: &Window) -> usize {
@@ -1509,6 +1528,7 @@ impl Engine {
                 // Desinstalado (o executável sumiu) sai da lista. O perfil guarda as opções,
                 // que voltam se o jogo for reinstalado.
                 !game.hidden
+                    && !game.path.as_deref().is_some_and(crate::installed::is_launcher_path)
                     && game
                         .path
                         .as_deref()
@@ -1683,6 +1703,8 @@ const GAMES: &[&str] = &[
     "gta5_enhanced",
     "rdr2",
     "minecraft.windows",
+    "minecraftjava",
+    "mcplaceholderstub",
     "robloxplayerbeta",
     "valorant-win64-shipping",
     "league of legends",

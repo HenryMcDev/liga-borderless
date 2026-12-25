@@ -16,10 +16,10 @@ use core::{
     sync::atomic::{AtomicIsize, AtomicUsize, Ordering},
 };
 use windows_sys::Win32::{
-    Foundation::{BOOL, HINSTANCE, HWND},
+    Foundation::{BOOL, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM},
     Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST},
     System::{
-        LibraryLoader::{DisableThreadLibraryCalls, GetModuleHandleW, GetProcAddress, LoadLibraryW},
+        LibraryLoader::{DisableThreadLibraryCalls, GetModuleFileNameW, GetModuleHandleW, GetProcAddress, LoadLibraryW},
         Memory::{VirtualProtect, PAGE_PROTECTION_FLAGS, PAGE_READWRITE},
         SystemInformation::GetSystemDirectoryW,
     },
@@ -246,10 +246,168 @@ unsafe fn publish_swap_chain(window: HWND, mut width: u32, mut height: u32) {
     publish_resolution(window, width, height);
 }
 
-unsafe fn borderless(window: HWND) {
-    if window.is_null() {
+// Ícone e Alt+Tab
+// ---------------------------------------------------------------------------------------
+// O jogo continua achando que está em tela cheia: ao perder o foco ele se minimiza, e no
+// Alt+Tab aparece uma tela escura. O foco não é escondido dele (isso prenderia o mouse): só
+// a janela volta, atrás das outras, com a última imagem.
+
+const RESTORE: u32 = WM_APP + 0x3c42;
+const RESTORE_DONE: u32 = RESTORE + 1;
+/// Entre a volta da janela e a devolução do foco, o jogo não fica sabendo que o recebeu; senão
+/// acharia que voltou e se minimizaria outra vez.
+static RESTORING: AtomicUsize = AtomicUsize::new(0);
+static HOOKED: AtomicIsize = AtomicIsize::new(0);
+static ORIGINAL_PROC: AtomicIsize = AtomicIsize::new(0);
+/// A pessoa mandou minimizar (e não o jogo por conta própria).
+static ASKED: AtomicUsize = AtomicUsize::new(0);
+/// Já trouxemos a janela de volta desde que ela perdeu o foco: não insiste.
+static RESTORED: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(target_pointer_width = "64")]
+unsafe fn replace_proc(window: HWND, proc_: isize) -> isize {
+    if IsWindowUnicode(window) != 0 {
+        SetWindowLongPtrW(window, GWLP_WNDPROC, proc_)
+    } else {
+        SetWindowLongPtrA(window, GWLP_WNDPROC, proc_)
+    }
+}
+
+#[cfg(target_pointer_width = "32")]
+unsafe fn replace_proc(window: HWND, proc_: isize) -> isize {
+    if IsWindowUnicode(window) != 0 {
+        SetWindowLongW(window, GWLP_WNDPROC, proc_ as i32) as isize
+    } else {
+        SetWindowLongA(window, GWLP_WNDPROC, proc_ as i32) as isize
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+unsafe fn class_icon(window: HWND) -> usize {
+    GetClassLongPtrW(window, GCLP_HICON)
+}
+
+#[cfg(target_pointer_width = "32")]
+unsafe fn class_icon(window: HWND) -> usize {
+    GetClassLongW(window, GCLP_HICON) as usize
+}
+
+/// Janela sem ícone nenhum recebe o do executável, para a barra de tarefas e o Alt+Tab.
+unsafe fn give_icon(window: HWND) {
+    if class_icon(window) != 0 || SendMessageW(window, WM_GETICON, ICON_BIG as usize, 0) != 0 {
         return;
     }
+    let mut path = [0u16; 520];
+    let length = GetModuleFileNameW(null_mut(), path.as_mut_ptr(), 519);
+    if length == 0 || length >= 519 {
+        return;
+    }
+    for (kind, side) in [(ICON_BIG, 32), (ICON_SMALL, 16)] {
+        let mut icon: HICON = null_mut();
+        if PrivateExtractIconsW(path.as_ptr(), 0, side, side, &mut icon, null_mut(), 1, 0) == 1
+            && !icon.is_null()
+        {
+            SendMessageW(window, WM_SETICON, kind as usize, icon as isize);
+        }
+    }
+}
+
+unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match message {
+        WM_ACTIVATE | WM_ACTIVATEAPP | WM_NCACTIVATE | WM_SETFOCUS | WM_KILLFOCUS
+            if RESTORING.load(Ordering::Acquire) != 0 =>
+        {
+            return if IsWindowUnicode(window) != 0 {
+                DefWindowProcW(window, message, wparam, lparam)
+            } else {
+                DefWindowProcA(window, message, wparam, lparam)
+            };
+        }
+        RESTORE_DONE => {
+            RESTORING.store(0, Ordering::Release);
+            return 0;
+        }
+        WM_SYSCOMMAND if wparam & 0xfff0 == SC_MINIMIZE as usize => ASKED.store(1, Ordering::Release),
+        WM_ACTIVATEAPP if wparam != 0 => {
+            ASKED.store(0, Ordering::Release);
+            RESTORED.store(0, Ordering::Release);
+        }
+        WM_SIZE if wparam == SIZE_MINIMIZED as usize => {
+            if ASKED.load(Ordering::Acquire) == 0 && RESTORED.load(Ordering::Acquire) == 0 {
+                PostMessageW(window, RESTORE, 0, 0);
+            }
+        }
+        RESTORE => {
+            let front = GetForegroundWindow();
+            if IsIconic(window) != 0 && front != window {
+                RESTORED.store(1, Ordering::Release);
+                RESTORING.store(1, Ordering::Release);
+                ShowWindow(window, SW_SHOWNOACTIVATE);
+                // No fundo da pilha: deixa de ficar "sempre no topo" e não cobre nada.
+                let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+                SetWindowPos(window, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+                SetWindowPos(window, HWND_BOTTOM, 0, 0, 0, 0, flags);
+                // O Windows às vezes entrega o foco a quem é restaurado: devolve.
+                if !front.is_null() && GetForegroundWindow() == window {
+                    SetForegroundWindow(front);
+                }
+                // Lida depois das mensagens de foco que a troca acima ainda vai entregar.
+                PostMessageW(window, RESTORE_DONE, 0, 0);
+            }
+            return 0;
+        }
+        _ => {}
+    }
+    let original: WNDPROC = transmute(ORIGINAL_PROC.load(Ordering::Acquire));
+    if IsWindowUnicode(window) != 0 {
+        CallWindowProcW(original, window, message, wparam, lparam)
+    } else {
+        CallWindowProcA(original, window, message, wparam, lparam)
+    }
+}
+
+unsafe fn hook(window: HWND) {
+    if HOOKED.load(Ordering::Acquire) == window as isize {
+        return;
+    }
+    let proc_ = window_proc as *const () as isize;
+    // O original é guardado antes da troca: a primeira mensagem pode chegar de outra thread.
+    let current = current_proc(window);
+    if current == 0 || current == proc_ {
+        return;
+    }
+    ORIGINAL_PROC.store(current, Ordering::Release);
+    replace_proc(window, proc_);
+    HOOKED.store(window as isize, Ordering::Release);
+    give_icon(window);
+}
+
+#[cfg(target_pointer_width = "64")]
+unsafe fn current_proc(window: HWND) -> isize {
+    if IsWindowUnicode(window) != 0 {
+        GetWindowLongPtrW(window, GWLP_WNDPROC)
+    } else {
+        GetWindowLongPtrA(window, GWLP_WNDPROC)
+    }
+}
+
+#[cfg(target_pointer_width = "32")]
+unsafe fn current_proc(window: HWND) -> isize {
+    if IsWindowUnicode(window) != 0 {
+        GetWindowLongW(window, GWLP_WNDPROC) as isize
+    } else {
+        GetWindowLongA(window, GWLP_WNDPROC) as isize
+    }
+}
+
+unsafe fn borderless(window: HWND) {
+    // Minimizada, a janela fica onde está: o ajuste vem na volta.
+    if window.is_null() || IsIconic(window) != 0 {
+        return;
+    }
+    // Redefinição do dispositivo com o jogo em segundo plano não pode puxar o foco.
+    let background = HOOKED.load(Ordering::Acquire) == window as isize && GetForegroundWindow() != window;
+    hook(window);
     let mut info: MONITORINFO = core::mem::zeroed();
     info.cbSize = size_of::<MONITORINFO>() as u32;
     if GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &mut info) == 0 {
@@ -266,7 +424,9 @@ unsafe fn borderless(window: HWND) {
         area.top,
         area.right - area.left,
         area.bottom - area.top,
-        SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+        SWP_FRAMECHANGED
+            | SWP_SHOWWINDOW
+            | if background { SWP_NOACTIVATE | SWP_NOZORDER } else { 0 },
     );
 }
 

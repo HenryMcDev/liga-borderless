@@ -53,6 +53,16 @@
       "Library",
     "Ativados":
       "Enabled",
+    "Não encontrei um jogo neste arquivo":
+      "I couldn't find a game in this file",
+    "Arraste um .exe ou o atalho do jogo":
+      "Drag an .exe or the game's shortcut",
+    "Já está na biblioteca":
+      "Already in your library",
+    "Já estava na biblioteca: {0}":
+      "Already in your library: {0}",
+    "Arraste o jogo ou o atalho dele para cá":
+      "Drag the game or its shortcut here",
     "Desativados":
       "Disabled",
     "Solte para adicionar":

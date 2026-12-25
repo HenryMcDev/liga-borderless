@@ -2,9 +2,11 @@
 
 mod compat;
 mod cover;
+mod dropped;
 mod emulators;
 mod engine;
 mod gameres;
+mod hydra;
 mod installed;
 mod online;
 mod startup;
@@ -253,17 +255,85 @@ async fn choose_executables(app: AppHandle) -> Result<Dashboard, String> {
     register_games(app, paths, None, Some(false)).await
 }
 
-/// Executáveis arrastados para a janela.
+/// O que um arquivo arrastado representa, para a interface mostrar antes de adicionar.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Dropped {
+    title: String,
+    /// Jogo de loja instalado de onde o atalho veio.
+    game_id: Option<String>,
+    path: Option<PathBuf>,
+    hidden_id: Option<String>,
+    /// Capa da Steam ou, sem ela, o ícone do executável.
+    art: Option<String>,
+    cover: bool,
+}
+
 #[tauri::command]
-async fn add_executables(app: AppHandle, paths: Vec<PathBuf>) -> Result<Dashboard, String> {
-    let paths = paths
-        .into_iter()
-        .filter(|path| {
-            path.extension()
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
-        })
-        .collect();
-    register_games(app, paths, None, Some(false)).await
+async fn inspect_drop(app: AppHandle, paths: Vec<PathBuf>) -> Result<Vec<Dropped>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let catalogue = |refresh: bool| -> Result<Vec<installed::InstalledGame>, String> {
+            let mut saved = state
+                .installed
+                .lock()
+                .map_err(|_| "A busca de jogos ficou indisponível.")?;
+            if refresh || saved.is_none() {
+                let games = installed::scan();
+                lock(&state)?.update_installed(&games);
+                *saved = Some(games);
+            }
+            Ok(saved.clone().unwrap_or_default())
+        };
+        let mut games = catalogue(false)?;
+        let mut rescanned = false;
+        let mut found = Vec::new();
+        for target in paths.iter().take(20).filter_map(|path| dropped::read(path)) {
+            let mut game = target.installed_game(&games).cloned();
+            // Pode ter sido instalado depois da última busca.
+            if game.is_none() && !rescanned {
+                rescanned = true;
+                games = catalogue(true)?;
+                game = target.installed_game(&games).cloned();
+            }
+            let executable = target.game_executable().map(std::path::Path::to_path_buf);
+            if game.is_none() && executable.is_none() {
+                continue;
+            }
+            let hidden_id = match &executable {
+                Some(path) => lock(&state)?.hidden_game(path),
+                None => None,
+            };
+            let steam = game
+                .as_ref()
+                .and_then(|game| game.id.strip_prefix("steam:")?.parse().ok())
+                .and_then(installed::steam_cover);
+            let cover = steam.is_some();
+            let art = steam.or_else(|| {
+                executable
+                    .clone()
+                    .or_else(|| game.as_ref().and_then(installed::locate_executable))
+                    .and_then(|path| windows::large_icon(&path.to_string_lossy()))
+            });
+            found.push(Dropped {
+                title: game.as_ref().map_or_else(|| target.name.clone(), |game| game.title.clone()),
+                game_id: game.map(|game| game.id),
+                path: executable,
+                hidden_id,
+                art,
+                cover,
+            });
+        }
+        Ok(found)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Jogo arrastado para a janela: entra na biblioteca sem ligar nada.
+#[tauri::command]
+async fn add_dropped(app: AppHandle, path: PathBuf, title: String) -> Result<Dashboard, String> {
+    register_games(app, vec![path], Some(title), None).await
 }
 
 #[tauri::command]
@@ -521,9 +591,7 @@ fn notify_update(app: &AppHandle, version: &str) {
     } else {
         ("Atualização disponível", format!("Abra o Liga Borderless para atualizar para a versão {version}."))
     };
-    if let Ok(hwnd) = window.hwnd() {
-        windows::notify(hwnd.0 as usize, title, &message);
-    }
+    windows::notify(title, &message);
 }
 
 /// O instalador e o desinstalador sinalizam este evento para fechar o app com segurança,
@@ -820,7 +888,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             dashboard,
             change,
             choose_executables,
-            add_executables,
+            inspect_drop,
+            add_dropped,
             installed_games,
             add_installed_game,
             window_icon,
@@ -886,7 +955,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(icon) = app.default_window_icon() {
                 tray = tray.icon(icon.clone());
             }
-            tray.build(app)?;
+            let tray = tray.build(app)?;
+            tray.with_inner_tray_icon(|icon| windows::set_tray_window(icon.window_handle() as usize))?;
             // Barra de título no tema salvo antes de mostrar a janela (sem trocar na frente do usuário).
             let theme = {
                 let state = app.state::<AppState>();
@@ -949,52 +1019,37 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                     if !refusals.is_empty() {
-                        if let Some(owner) = handle
-                            .get_webview_window("main")
-                            .and_then(|window| window.hwnd().ok())
-                        {
-                            for game in refusals {
-                                let (title, message) = if english {
-                                    ("One more step needed", format!("{game} undoes fullscreen. Open Liga Borderless to fix it."))
-                                } else {
-                                    ("Falta um passo", format!("{game} desfaz a tela cheia. Abra o Liga Borderless para resolver."))
-                                };
-                                windows::notify(owner.0 as usize, title, &message);
-                            }
+                        for game in refusals {
+                            let (title, message) = if english {
+                                ("One more step needed", format!("{game} undoes fullscreen. Open Liga Borderless to fix it."))
+                            } else {
+                                ("Falta um passo", format!("{game} desfaz a tela cheia. Abra o Liga Borderless para resolver."))
+                            };
+                            windows::notify(title, &message);
                         }
                     }
                     if !mismatches.is_empty() {
-                        if let Some(owner) = handle
-                            .get_webview_window("main")
-                            .and_then(|window| window.hwnd().ok())
-                        {
-                            for (game, found) in mismatches {
-                                let size = format!("{}×{}", found.width, found.height);
-                                let monitor = format!("{}×{}", found.monitor_width, found.monitor_height);
-                                let (title, message) = match (english, found.exact) {
-                                    (true, true) => ("Wrong resolution", format!("{game} is at {size}. Change it to {monitor} in the game's video options.")),
-                                    (true, false) => ("Check the resolution", format!("{game} seems to be at {size}. Check that it is {monitor} in the game's video options.")),
-                                    (false, true) => ("Resolução incorreta", format!("{game} está em {size}. Mude para {monitor} nas opções de vídeo do jogo.")),
-                                    (false, false) => ("Confira a resolução", format!("{game} parece estar em {size}. Veja se está em {monitor} nas opções de vídeo do jogo.")),
-                                };
-                                windows::notify(owner.0 as usize, title, &message);
-                            }
+                        for (game, found) in mismatches {
+                            let size = format!("{}×{}", found.width, found.height);
+                            let monitor = format!("{}×{}", found.monitor_width, found.monitor_height);
+                            let (title, message) = match (english, found.exact) {
+                                (true, true) => ("Wrong resolution", format!("{game} is at {size}. Change it to {monitor} in the game's video options.")),
+                                (true, false) => ("Check the resolution", format!("{game} seems to be at {size}. Check that it is {monitor} in the game's video options.")),
+                                (false, true) => ("Resolução incorreta", format!("{game} está em {size}. Mude para {monitor} nas opções de vídeo do jogo.")),
+                                (false, false) => ("Confira a resolução", format!("{game} parece estar em {size}. Veja se está em {monitor} nas opções de vídeo do jogo.")),
+                            };
+                            windows::notify(title, &message);
                         }
                     }
                     if !notices.is_empty() {
-                        if let Some(owner) = handle
-                            .get_webview_window("main")
-                            .and_then(|window| window.hwnd().ok())
-                        {
-                            let title = if english { "Fullscreen on" } else { "Tela cheia ativada" };
-                            for game in notices {
-                                let message = if english {
-                                    format!("{game} is now borderless fullscreen.")
-                                } else {
-                                    format!("{game} está em tela cheia sem bordas.")
-                                };
-                                windows::notify(owner.0 as usize, title, &message);
-                            }
+                        let title = if english { "Fullscreen on" } else { "Tela cheia ativada" };
+                        for game in notices {
+                            let message = if english {
+                                format!("{game} is now borderless fullscreen.")
+                            } else {
+                                format!("{game} está em tela cheia sem bordas.")
+                            };
+                            windows::notify(title, &message);
                         }
                     }
                     // Durante um ajuste, confere logo; parado, economiza.
@@ -1036,14 +1091,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 api.prevent_close();
                 if minimize {
                     if !state.tray_notice_shown.swap(true, Ordering::AcqRel) {
-                        if let Ok(hwnd) = window.hwnd() {
-                            let (title, message) = if english {
-                                ("Liga Borderless is still running", "It's in the tray, near the clock, and keeps detecting your games. To quit, right-click the icon and choose Quit.")
-                            } else {
-                                ("O Liga Borderless continua aberto", "Ele está na bandeja, perto do relógio, e segue detectando seus jogos. Para fechar de vez, clique com o botão direito no ícone e escolha Sair.")
-                            };
-                            windows::notify(hwnd.0 as usize, title, message);
-                        }
+                        let (title, message) = if english {
+                            ("Liga Borderless is still running", "It's in the tray, near the clock, and keeps detecting your games. To quit, right-click the icon and choose Quit.")
+                        } else {
+                            ("O Liga Borderless continua aberto", "Ele está na bandeja, perto do relógio, e segue detectando seus jogos. Para fechar de vez, clique com o botão direito no ícone e escolha Sair.")
+                        };
+                        windows::notify(title, message);
                     }
                     let _ = window.hide();
                 } else {

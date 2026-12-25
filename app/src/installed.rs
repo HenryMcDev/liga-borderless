@@ -189,47 +189,100 @@ fn uninstall_games(results: &mut Vec<InstalledGame>) {
     }
 }
 
-/// Jogos do app Xbox/PC Game Pass instalados na pasta padrão `X:\XboxGames`.
+const PACKAGES: &str = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages";
+
+/// Valor de um atributo no primeiro elemento `tag` de um XML simples.
+fn xml_attribute(text: &str, tag: &str, name: &str) -> Option<String> {
+    // O espaço depois do nome evita que "<Executable" case com "<ExecutableList>".
+    let start = text
+        .match_indices(&format!("<{tag}"))
+        .map(|(at, found)| (at, at + found.len()))
+        .find(|&(_, end)| text[end..].starts_with(char::is_whitespace))?
+        .0;
+    let element = &text[start..start + text[start..].find('>')?];
+    let value = element.find(&format!(" {name}=\""))
+        .or_else(|| element.find(&format!("\n{name}=\"")))
+        .or_else(|| element.find(&format!("\t{name}=\"")))?
+        + name.len() + 3;
+    let end = element[value..].find('"')?;
+    Some(element[value..value + end].to_owned())
+}
+
+/// Caminho real, sem o prefixo `\\?\`: as pastas em `WindowsApps` são atalhos para onde o
+/// jogo foi instalado (`XboxGames`, por exemplo).
+pub fn real_path(path: &Path) -> PathBuf {
+    let Ok(resolved) = path.canonicalize() else {
+        return path.to_owned();
+    };
+    let text = resolved.to_string_lossy();
+    PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(&text))
+}
+
+/// O launcher do Minecraft abre o jogo, mas não é o jogo.
+pub fn is_launcher_path(path: &str) -> bool {
+    let path = path.to_lowercase().replace('/', "\\");
+    path.contains(r"\minecraft launcher\") || path.contains("microsoft.4297127d64ec6_")
+}
+
+/// Jogos do app Xbox e da Microsoft Store: os pacotes instalados que trazem a configuração de
+/// jogo da Microsoft, em qualquer disco ou pasta.
 fn xbox_games(results: &mut Vec<InstalledGame>) {
-    for drive in b'C'..=b'Z' {
-        let root = PathBuf::from(format!(r"{}:\XboxGames", drive as char));
-        if !root.is_dir() {
+    for package in registry_subkeys(HKEY_CURRENT_USER, PACKAGES, KEY_WOW64_64KEY) {
+        let subkey = format!(r"{PACKAGES}\{package}");
+        let Some(root) = registry_path(HKEY_CURRENT_USER, &subkey, "PackageRootFolder", 0) else {
+            continue;
+        };
+        let Some(config) = text_file(&root.join("MicrosoftGame.config")) else {
+            continue;
+        };
+        let directory = real_path(&root);
+        if is_launcher_path(&format!(r"{}\", directory.display())) {
             continue;
         }
-        for entry in files(&root) {
-            let content = entry.path().join("Content");
-            let Some(config) = text_file(&content.join("MicrosoftGame.config")) else {
-                continue;
-            };
-            let attribute = |name: &str| {
-                let start = config.find(&format!("{name}=\""))? + name.len() + 2;
-                let end = config[start..].find('"')?;
-                Some(config[start..start + end].to_owned())
-            };
-            let folder = entry.file_name().to_string_lossy().into_owned();
-            let title = attribute("DefaultDisplayName")
-                .filter(|title| !title.starts_with("ms-resource:"))
-                .unwrap_or_else(|| folder.clone());
-            let executable = config
-                .find("<Executable ")
-                .and_then(|start| {
-                    let rest = &config[start..];
-                    let name = rest.find("Name=\"")? + 6;
-                    let end = rest[name..].find('"')?;
-                    Some(content.join(&rest[name..name + end]))
-                })
-                .and_then(|exe| canonical_executable(&exe, &content));
-            results.push(InstalledGame {
-                id: format!("xbox:{}", folder.to_lowercase()),
-                title,
-                source: "Xbox",
-                directory: content,
-                executable,
-                launch: None,
-                updated: None,
-            });
-        }
+        let (Some(name), Some(publisher)) = (package.split('_').next(), package.rsplit('_').next())
+        else {
+            continue;
+        };
+        // Numa instalação do app Xbox, a pasta do jogo é a que está acima de `Content`.
+        let folder = if directory.ends_with("Content") { directory.parent() } else { None }
+            .and_then(Path::file_name)
+            .map_or_else(|| name.to_owned(), |folder| folder.to_string_lossy().into_owned());
+        let title = xml_attribute(&config, "ShellVisuals", "DefaultDisplayName")
+            .filter(|title| !title.starts_with("ms-resource:"))
+            .unwrap_or_else(|| folder.clone());
+        let executable = xml_attribute(&config, "Executable", "Name")
+            .and_then(|file| canonical_executable(&directory.join(file), &directory));
+        let launch = text_file(&root.join("AppxManifest.xml"))
+            .and_then(|manifest| xml_attribute(&manifest, "Application", "Id"))
+            .map(|app| format!(r"shell:AppsFolder\{name}_{publisher}!{app}"));
+        results.push(InstalledGame {
+            id: format!("xbox:{}", folder.to_lowercase()),
+            title,
+            source: "Xbox",
+            directory,
+            executable,
+            launch,
+            updated: None,
+        });
     }
+}
+
+/// Executável que representa o Minecraft Java instalado pelo app Xbox, se houver: as janelas
+/// do jogo, que são do Java, passam a contar como ele.
+pub fn minecraft_java() -> Option<&'static Path> {
+    static FOUND: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    FOUND
+        .get_or_init(|| {
+            let mut games = Vec::new();
+            xbox_games(&mut games);
+            games
+                .into_iter()
+                .find(|game| {
+                    game.launch.as_deref().is_some_and(|link| link.contains("MinecraftJavaEdition_"))
+                })
+                .and_then(|game| game.executable)
+        })
+        .as_deref()
 }
 
 #[derive(Deserialize)]
@@ -583,6 +636,30 @@ fn epic_games(results: &mut Vec<InstalledGame>) {
     }
 }
 
+/// Jogos do Hydra com executável definido. Os que já vieram de uma loja instalada (mesmo
+/// executável dentro da pasta) não entram de novo.
+fn hydra_games(results: &mut Vec<InstalledGame>) {
+    let known: Vec<String> = results.iter().map(|game| path_key(&game.directory)).collect();
+    for game in crate::hydra::games() {
+        let Some(directory) = game.executable.parent().map(Path::to_path_buf) else {
+            continue;
+        };
+        let executable = path_key(&game.executable);
+        if known.iter().any(|folder| executable.starts_with(&format!("{folder}\\"))) {
+            continue;
+        }
+        results.push(InstalledGame {
+            id: format!("hydra:{}:{}", game.shop, game.object_id),
+            launch: Some(game.link()),
+            executable: canonical_executable(&game.executable, &directory),
+            title: game.title,
+            source: "Hydra",
+            directory,
+            updated: None,
+        });
+    }
+}
+
 pub fn scan() -> Vec<InstalledGame> {
     let mut results = Vec::new();
     steam_games(&mut results);
@@ -591,6 +668,7 @@ pub fn scan() -> Vec<InstalledGame> {
     ubisoft_games(&mut results);
     uninstall_games(&mut results);
     xbox_games(&mut results);
+    hydra_games(&mut results);
     unique_games(results)
 }
 
